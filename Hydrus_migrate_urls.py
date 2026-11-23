@@ -405,7 +405,20 @@ def perform_rollback(api_url: str, api_key: str | None, rollback_path: str, cust
 	print("============================================================")
 
 	try:
-		confirmation = input("\nTo revert these exact changes in Hydrus now, type 'yes, rollback' (anything else will cancel): ").strip().lower()
+		while True:
+			confirmation = input("\nTo preview all rollback changes, type 'print', or to revert these exact changes in Hydrus now, type 'yes, rollback' (anything else will cancel): ").strip().lower()
+			if confirmation == "print":
+				preview_items = [
+					{
+						"hash": entry["hash"],
+						"urls_added": entry.get("urls_removed", []),
+						"urls_removed": entry.get("urls_added", []),
+					}
+					for entry in applied_files
+				]
+				print_details(preview_items)
+			else:
+				break
 	except (KeyboardInterrupt, EOFError):
 		confirmation = ""
 
@@ -525,6 +538,26 @@ def prepare_hydrus_api_regex(pattern: str) -> tuple[str, list[str]]:
 
 	return safe, warnings
 
+def print_details(changes: list[dict], track_removed: bool = True, track_added: bool = True):
+	for item in changes:
+		summary = f"\n  - {item['hash']}"
+		if track_added or track_removed:
+			summary += " ("
+		if track_added:
+			summary += f"+{len(item['urls_added'])} added"
+			if track_removed:
+				summary += ", "
+		if track_removed:
+			summary += f"-{len(item['urls_removed'])} removed"
+		if track_added or track_removed:
+					summary += ")"
+		print(summary)
+		if track_added:
+			for url in item["urls_added"]:
+				print(f"      [+] {url}")
+		if track_removed:
+			for url in item["urls_removed"]:
+				print(f"      [-] {url}")
 
 
 def main():
@@ -536,6 +569,9 @@ def main():
 		return
 
 	api_key, old_domain, new_domain, mode, dry_run, use_regex = get_interactive_inputs(args)
+
+	track_removed = mode in ("replace", "delete")
+	track_added = mode != "delete"
 
 	compiled_regex = None
 	if use_regex:
@@ -674,14 +710,12 @@ def main():
 
 	# 4. Calculate Dry Run Averages & Outliers
 	modified_count = log_data["summary"]["files_modified"]
-	if dry_run and modified_count > 0:
+	if modified_count > 0:
 		avg_added = log_data["summary"]["total_urls_added"] / modified_count
 		rounded_added = round_half_up(avg_added)
 
 		avg_removed = log_data["summary"]["total_urls_removed"] / modified_count
 		rounded_removed = round_half_up(avg_removed)
-
-		track_removed = mode in ("replace", "delete")
 
 		outliers = []
 		for entry in log_data["files"]:
@@ -700,7 +734,7 @@ def main():
 					"urls_removed": entry["urls_removed"],
 				})
 
-		log_data["dry_run_analysis"] = {
+		log_data["analysis"] = {
 			"average_urls_added_per_file": avg_added,
 			"rounded_average_urls_added": rounded_added,
 			"average_urls_removed_per_file": avg_removed if track_removed else 0,
@@ -719,9 +753,9 @@ def main():
 	if log_data["summary"]["errors"]:
 		print(f"Errors encountered    : {log_data['summary']['errors']}")
 
-	if dry_run and modified_count > 0:
-		analysis = log_data["dry_run_analysis"]
-		print("\n--- Dry Run Anomaly Check ---")
+	if modified_count > 0:
+		analysis = log_data["analysis"]
+		print("\n--- Anomaly Check ---")
 		print(f"Avg URLs added/file   : {analysis['average_urls_added_per_file']:.5f} (expected whole number: {analysis['rounded_average_urls_added']})")
 		if track_removed:
 			print(f"Avg URLs removed/file : {analysis['average_urls_removed_per_file']:.5f} (expected whole number: {analysis['rounded_average_urls_removed']})")
@@ -729,16 +763,7 @@ def main():
 		outliers = analysis["outlier_files"]
 		if outliers:
 			print(f"\nFiles differing from the rounded average ({len(outliers)} found):")
-			for item in outliers:
-				if track_removed:
-					print(f"\n  - {item['hash']} (+{item['urls_added_count']} added, -{item['urls_removed_count']} removed)")
-				else:
-					print(f"\n  - {item['hash']} (+{item['urls_added_count']} added)")
-
-				for url in item["urls_added"]:
-					print(f"      [+] {url}")
-				for url in item["urls_removed"]:
-					print(f"      [-] {url}")
+			print_details(outliers,track_removed=track_removed,track_added=track_added)
 		else:
 			print("\nAll files match the rounded average! No outliers found.")
 
@@ -760,7 +785,12 @@ def main():
 
 
 		try:
-			confirmation = input("\nTo apply these exact changes to Hydrus now, type 'yes, run' (anything else will cancel): ").strip().lower()
+			while True:
+				confirmation = input("\nTo preview all changes, type 'print', or to apply these exact changes to Hydrus now, type 'yes, run' (anything else will cancel): ").strip().lower()
+				if confirmation == "print":
+					print_details(log_data["files"])
+				else:
+					break
 		except (KeyboardInterrupt, EOFError):
 			confirmation = ""
 
