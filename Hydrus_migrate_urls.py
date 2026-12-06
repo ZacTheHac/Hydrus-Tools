@@ -21,6 +21,17 @@ python hydrus_migrate_urls.py \
 #or: --regex --old-domain "^https?://*OLD*\.com" --new-domain "https://new.com"
 	#will only match the URLs that are specifically on *OLD*.com, no subdomains, but doesn't care about https or http, and then converts them to new.com URLs. Done without regex, subdomains are matched, too.
 
+def get_hydrus_version(api_url: str, headers: dict | None = None) -> int | None:
+	"""Fetches the connected Hydrus client version from /api_version, or None if unavailable."""
+	try:
+		res = requests.get(f"{api_url}/api_version", headers=headers or {}, timeout=10)
+		res.raise_for_status()
+		data = res.json()
+		version = data.get("hydrus_version")
+		return int(version) if version is not None else None
+	except (requests.RequestException, ValueError, TypeError):
+		return None
+
 def post_url_association(api_url: str, headers: dict, file_hash: str, urls_to_add: list, urls_to_delete: list):
 	"""Sends a URL add/delete association payload for a single file hash to Hydrus."""
 	payload = {
@@ -189,7 +200,7 @@ def get_interactive_inputs(args):
 	"""Prompts the user for any options not passed via CLI flags."""
 	api_key = args.api_key
 	while not api_key:
-		print("An API key can be gotten in Hydrus under 'services -> review services -> local -> client api'")
+		print("An API key can be gotten in Hydrus under 'services -> review -> local -> client api'")
 		api_key = input("Enter your Hydrus Client API Access Key: ").strip()
 
 	mode = args.mode
@@ -359,7 +370,7 @@ def verify_api_permissions(api_url: str, headers: dict, require_search: bool, re
 			print("Error: Your API key is missing required permissions:")
 			for perm in missing_perms:
 				print(f"  - {perm}")
-			print("Update the key permissions in Hydrus under 'services -> review services -> local -> client api'.")
+			print("Update the key permissions in Hydrus under 'services -> review -> local -> client api'.")
 			sys.exit(1)
 	return can_edit_urls
 
@@ -600,19 +611,26 @@ def main():
 
 	# 1. Verify API connection and check permissions
 	can_edit_urls = verify_api_permissions(args.api_url, headers, require_search=True, require_edit=(not dry_run))
-
+	hydrus_version = get_hydrus_version(args.api_url, headers)
+	skip_regex_mitigation = hydrus_version is not None and hydrus_version >= 697
+	print(f"Hydrus Client v{hydrus_version}") if hydrus_version is not None else print("Hydrus Client version unknown.")
+	
 
 	# 2. Search for matching files
 	if use_regex:
-		hydrus_safe_regex, regex_warnings = prepare_hydrus_api_regex(old_domain)
-		if regex_warnings:
-			print("WARNING: Hydrus Client API lowercases regex search strings (see https://github.com/hydrusnetwork/hydrus/issues/2122).")
-			print("Applying automatic workarounds for the API search query (your exact original regex will still be used locally):")
-			for w in regex_warnings:
-				print(f"  - {w}")
-			print()
-		print(f"Searching for files with known URLs matching regex '{hydrus_safe_regex}'...")
-		predicate = f"system:has url matching regex {hydrus_safe_regex}"
+		if skip_regex_mitigation:
+			api_regex = old_domain
+			#print(f"Hydrus v{hydrus_version} detected (>= 697) — skipping regex search workaround.")
+		else:
+			api_regex, regex_warnings = prepare_hydrus_api_regex(old_domain)
+			if regex_warnings:
+				print("WARNING: Hydrus Client API pre-v697 lowercases regex search strings (see https://github.com/hydrusnetwork/hydrus/issues/2122).")
+				print("Applying automatic workarounds for the API search query (your exact original regex will still be used locally):")
+				for w in regex_warnings:
+					print(f"  - {w}")
+				print()
+		print(f"Searching for files with known URLs matching regex '{api_regex}'...")
+		predicate = f"system:has url matching regex {api_regex}"
 	else:
 		print(f"Searching for files with known URLs on domain '{old_domain}'...")
 		predicate = f"system:has domain {old_domain}"
