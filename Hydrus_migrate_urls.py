@@ -766,8 +766,8 @@ def main():
 
 	print("\n--- Summary ---")
 	print(f"Files {'that would be ' if dry_run else ''}modified : {modified_count}")
-	print(f"URLs {'that would be ' if dry_run else ''}added    : {log_data['summary']['total_urls_added']}")
-	print(f"URLs {'that would be ' if dry_run else ''}removed  : {log_data['summary']['total_urls_removed']}")
+	print(f"URLs {'that would be ' if dry_run else ''}added     : {log_data['summary']['total_urls_added']}")
+	print(f"URLs {'that would be ' if dry_run else ''}removed   : {log_data['summary']['total_urls_removed']}")
 	if log_data["summary"]["errors"]:
 		print(f"Errors encountered    : {log_data['summary']['errors']}")
 
@@ -785,6 +785,33 @@ def main():
 		else:
 			print("\nAll files match the rounded average! No outliers found.")
 
+	
+	print("\n--- Configuration ---")
+	print(f"API URL    : {args.api_url}")
+	print(f"Match Type : {'REGEX' if use_regex else 'DOMAIN'}")
+	print(f"Old Domain : {old_domain}")
+	print(f"New Domain : {new_domain if mode != 'delete' else 'N/A (delete mode)'}")
+	print(f"Mode       : {mode.upper()}")
+	print(f"Log File   : {log_filename}")
+
+	print("\n--- Summary ---")
+	print(f"Files {'that would be ' if dry_run else ''}modified : {modified_count}")
+	print(f"URLs {'that would be ' if dry_run else ''}added     : {log_data['summary']['total_urls_added']}")
+	print(f"URLs {'that would be ' if dry_run else ''}removed   : {log_data['summary']['total_urls_removed']}")
+	if log_data["summary"]["errors"]:
+		print(f"Errors encountered    : {log_data['summary']['errors']}")
+	
+	analysis = log_data["analysis"]
+	print(f"Avg URLs added/file   : {analysis['average_urls_added_per_file']:.5f} (expected whole number: {analysis['rounded_average_urls_added']})")
+	if track_removed:
+		print(f"Avg URLs removed/file : {analysis['average_urls_removed_per_file']:.5f} (expected whole number: {analysis['rounded_average_urls_removed']})")
+	
+	outliers = analysis["outlier_files"]
+	if outliers:
+		print(f"{len(outliers)} files differing from the rounded average found")
+	else:
+		print("All files match the rounded average! No outliers found.")
+	
 	print(f"\nFull log saved to     : {log_filename}")
 
 	# 6. Explicit confirmation prompt to execute live run after a dry run
