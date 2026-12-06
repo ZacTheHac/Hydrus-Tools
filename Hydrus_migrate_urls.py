@@ -2,6 +2,7 @@ import argparse
 import re
 import json
 import sys
+import time
 from datetime import datetime
 from urllib.parse import urlparse
 from decimal import Decimal, ROUND_HALF_UP
@@ -20,6 +21,75 @@ python hydrus_migrate_urls.py \
 	#this will try to find all the URLs that were originally mis-parsed from "http:/domain.net", leading to the saved URL being "http://Sourcedomain.net/https:/domain.net"
 #or: --regex --old-domain "^https?://*OLD*\.com" --new-domain "https://new.com"
 	#will only match the URLs that are specifically on *OLD*.com, no subdomains, but doesn't care about https or http, and then converts them to new.com URLs. Done without regex, subdomains are matched, too.
+
+
+def format_eta(seconds: float | None) -> str:
+	"""Formats remaining seconds into a compact human-readable string."""
+	if seconds is None or seconds < 0 or seconds == float("inf"):
+		return "calculating..."
+	total_secs = int(round(seconds))
+	mins, secs = divmod(total_secs, 60)
+	hours, mins = divmod(mins, 60)
+	if hours > 0:
+		return f"{hours}h {mins:02d}m {secs:02d}s"
+	if mins > 0:
+		return f"{mins}m {secs:02d}s"
+	return f"{secs}s"
+
+
+class ProgressTracker:
+	"""Erases and redraws an in-place progress summary in the console when not in verbose mode."""
+
+	def __init__(self, total: int, track_added: bool = True, track_removed: bool = True, label: str = "Progress"):
+		self.total = total
+		self.track_added = track_added
+		self.track_removed = track_removed
+		self.label = label
+		self.start_time = time.monotonic()
+		self._lines_drawn = 0
+
+	def _clear_previous(self):
+		if self._lines_drawn > 0:
+			sys.stdout.write(f"\033[{self._lines_drawn}A\r\033[J")
+			self._lines_drawn = 0
+
+	def update(self, current: int, modified: int, added: int, removed: int, errors: int, force: bool = False):
+		if self.total <= 0:
+			return
+		elapsed = time.monotonic() - self.start_time
+		if not force and current < self.total and elapsed < 0.15:
+			return
+
+		pct = (current / self.total) * 100
+		eta_secs = (elapsed / current) * (self.total - current) if current > 0 else None
+
+		avg_added = (added / modified) if modified > 0 else 0.0
+		avg_removed = (removed / modified) if modified > 0 else 0.0
+
+		parts = []
+		if self.track_added:
+			parts.append(f"+{added} added (avg {avg_added:.1f}/file)")
+		if self.track_removed:
+			parts.append(f"-{removed} removed (avg {avg_removed:.1f}/file)")
+		tally_line = " | ".join(parts) if parts else f"{modified} modified"
+
+		lines = [
+			f"[{self.label}] File {current:,}/{self.total:,} ({pct:.1f}%) | ETA: {format_eta(eta_secs)}",
+			f"  URLs   : {tally_line}",
+			f"  Errors : {errors:,}",
+		]
+
+		self._clear_previous()
+		sys.stdout.write("\n".join(lines) + "\n")
+		sys.stdout.flush()
+		self._lines_drawn = len(lines)
+
+	def finish(self, current: int, modified: int, added: int, removed: int, errors: int):
+		if self.total <= 0:
+			return
+		self.update(current, modified, added, removed, errors, force=True)
+		self._lines_drawn = 0
+
 
 def get_hydrus_version(api_url: str, headers: dict | None = None) -> int | None:
 	"""Fetches the connected Hydrus client version from /api_version, or None if unavailable."""
@@ -192,6 +262,11 @@ def parse_args():
 		metavar="LOG_FILE",
 		help="Path to a live migration JSON log file to revert/undo",
 	)
+	parser.add_argument(
+		"--verbose",
+		action="store_true",
+		help="Print detailed per-file output instead of a compact ongoing progress summary",
+	)
 
 	return parser.parse_args()
 
@@ -284,7 +359,18 @@ def swap_url_domain(url: str, old_domain: str, new_domain: str) -> str | None:
 		pass
 	return None
 
-def execute_live_changes(api_url: str, headers: dict, planned_files: list, old_domain: str, new_domain: str, mode: str, candidate_count: int, log_filename: str):
+
+def execute_live_changes(
+	api_url: str,
+	headers: dict,
+	planned_files: list,
+	old_domain: str,
+	new_domain: str,
+	mode: str,
+	candidate_count: int,
+	log_filename: str,
+	verbose: bool = False,
+):
 	"""Applies the pre-calculated file URL updates to Hydrus and writes a live execution log."""
 	print("\n--- Executing Live Migration ---")
 	live_log_data = {
@@ -303,7 +389,16 @@ def execute_live_changes(api_url: str, headers: dict, planned_files: list, old_d
 		"files": [],
 	}
 
-	for entry in planned_files:
+	tracker = None
+	if not verbose and planned_files:
+		tracker = ProgressTracker(
+			total=len(planned_files),
+			track_added=(mode != "delete"),
+			track_removed=(mode in ("replace", "delete")),
+			label="Applying",
+		)
+
+	for idx, entry in enumerate(planned_files, start=1):
 		file_hash = entry["hash"]
 		urls_to_add = entry["urls_added"]
 		urls_to_delete = entry["urls_removed"]
@@ -323,14 +418,34 @@ def execute_live_changes(api_url: str, headers: dict, planned_files: list, old_d
 			live_entry["action"] = "error"
 			live_entry["error"] = str(e)
 			live_log_data["summary"]["errors"] += 1
-			print(f"[ERROR] Failed updating {file_hash}: {e}")
+			if verbose:
+				print(f"[ERROR] Failed updating {file_hash}: {e}")
 
 		live_log_data["files"].append(live_entry)
 		if live_entry["action"] != "error":
 			live_log_data["summary"]["files_modified"] += 1
 			live_log_data["summary"]["total_urls_added"] += len(urls_to_add)
 			live_log_data["summary"]["total_urls_removed"] += len(urls_to_delete)
-			print(f"[UPDATED] {file_hash} | +{len(urls_to_add)} added, -{len(urls_to_delete)} removed")
+			if verbose:
+				print(f"[UPDATED] {file_hash} | +{len(urls_to_add)} added, -{len(urls_to_delete)} removed")
+
+		if tracker:
+			tracker.update(
+				current=idx,
+				modified=live_log_data["summary"]["files_modified"],
+				added=live_log_data["summary"]["total_urls_added"],
+				removed=live_log_data["summary"]["total_urls_removed"],
+				errors=live_log_data["summary"]["errors"],
+			)
+
+	if tracker:
+		tracker.finish(
+			current=len(planned_files),
+			modified=live_log_data["summary"]["files_modified"],
+			added=live_log_data["summary"]["total_urls_added"],
+			removed=live_log_data["summary"]["total_urls_removed"],
+			errors=live_log_data["summary"]["errors"],
+		)
 
 	write_json_log(log_filename, live_log_data)
 
@@ -374,7 +489,7 @@ def verify_api_permissions(api_url: str, headers: dict, require_search: bool, re
 			sys.exit(1)
 	return can_edit_urls
 
-def perform_rollback(api_url: str, api_key: str | None, rollback_path: str, custom_log_file: str | None):
+def perform_rollback(api_url: str, api_key: str | None, rollback_path: str, custom_log_file: str | None, verbose: bool = False):
 	"""Reads a completed live migration log and reverts all applied URL additions/removals."""
 	try:
 		with open(rollback_path, "r", encoding="utf-8") as f:
@@ -415,18 +530,19 @@ def perform_rollback(api_url: str, api_key: str | None, rollback_path: str, cust
 	print(f"URLs to Remove   : {total_to_remove} (originally added)")
 	print("============================================================")
 
+	preview_items = [
+		{
+			"hash": entry["hash"],
+			"urls_added": entry.get("urls_removed", []),
+			"urls_removed": entry.get("urls_added", []),
+		}
+		for entry in applied_files
+	]
+
 	try:
 		while True:
 			confirmation = input("\nTo preview all rollback changes, type 'print', or to revert these exact changes in Hydrus now, type 'yes, rollback' (anything else will cancel): ").strip().lower()
 			if confirmation == "print":
-				preview_items = [
-					{
-						"hash": entry["hash"],
-						"urls_added": entry.get("urls_removed", []),
-						"urls_removed": entry.get("urls_added", []),
-					}
-					for entry in applied_files
-				]
 				print_details(preview_items)
 			else:
 				break
@@ -456,7 +572,11 @@ def perform_rollback(api_url: str, api_key: str | None, rollback_path: str, cust
 	}
 
 	print("\n--- Executing Rollback ---")
-	for entry in applied_files:
+	tracker = None
+	if not verbose:
+		tracker = ProgressTracker(total=len(applied_files), track_added=True, track_removed=True, label="Rollback")
+
+	for idx, entry in enumerate(applied_files, start=1):
 		file_hash = entry["hash"]
 		urls_to_add = entry.get("urls_removed", [])
 		urls_to_delete = entry.get("urls_added", [])
@@ -474,14 +594,34 @@ def perform_rollback(api_url: str, api_key: str | None, rollback_path: str, cust
 			rb_entry["action"] = "error"
 			rb_entry["error"] = str(e)
 			rollback_log_data["summary"]["errors"] += 1
-			print(f"[ERROR] Failed reverting {file_hash}: {e}")
+			if verbose:
+				print(f"[ERROR] Failed reverting {file_hash}: {e}")
 
 		rollback_log_data["files"].append(rb_entry)
 		if rb_entry["action"] != "error":
 			rollback_log_data["summary"]["files_reverted"] += 1
 			rollback_log_data["summary"]["total_urls_restored"] += len(urls_to_add)
 			rollback_log_data["summary"]["total_urls_removed"] += len(urls_to_delete)
-			print(f"[REVERTED] {file_hash} | +{len(urls_to_add)} restored, -{len(urls_to_delete)} removed")
+			if verbose:
+				print(f"[REVERTED] {file_hash} | +{len(urls_to_add)} restored, -{len(urls_to_delete)} removed")
+
+		if tracker:
+			tracker.update(
+				current=idx,
+				modified=rollback_log_data["summary"]["files_reverted"],
+				added=rollback_log_data["summary"]["total_urls_restored"],
+				removed=rollback_log_data["summary"]["total_urls_removed"],
+				errors=rollback_log_data["summary"]["errors"],
+			)
+
+	if tracker:
+		tracker.finish(
+			current=len(applied_files),
+			modified=rollback_log_data["summary"]["files_reverted"],
+			added=rollback_log_data["summary"]["total_urls_restored"],
+			removed=rollback_log_data["summary"]["total_urls_removed"],
+			errors=rollback_log_data["summary"]["errors"],
+		)
 
 	write_json_log(rollback_log_filename, rollback_log_data)
 
@@ -492,6 +632,7 @@ def perform_rollback(api_url: str, api_key: str | None, rollback_path: str, cust
 	if rollback_log_data["summary"]["errors"]:
 		print(f"Errors encountered    : {rollback_log_data['summary']['errors']}")
 	print(f"Rollback log saved to : {rollback_log_filename}")
+
 
 def prepare_hydrus_api_regex(pattern: str) -> tuple[str, list[str]]:
 	"""
@@ -561,7 +702,7 @@ def print_details(changes: list[dict], track_removed: bool = True, track_added: 
 		if track_removed:
 			summary += f"-{len(item['urls_removed'])} removed"
 		if track_added or track_removed:
-					summary += ")"
+			summary += ")"
 		print(summary)
 		if track_added:
 			for url in item["urls_added"]:
@@ -576,7 +717,7 @@ def main():
 
 	# Handle rollback mode separately before normal migration prompts
 	if args.rollback:
-		perform_rollback(args.api_url, args.api_key, args.rollback, args.log_file)
+		perform_rollback(args.api_url, args.api_key, args.rollback, args.log_file, verbose=args.verbose)
 		return
 
 	api_key, old_domain, new_domain, mode, dry_run, use_regex = get_interactive_inputs(args)
@@ -605,6 +746,7 @@ def main():
 	print(f"New Domain : {new_domain if mode != 'delete' else 'N/A (delete mode)'}")
 	print(f"Mode       : {mode.upper()}")
 	print(f"Dry Run    : {'YES (No changes will be made)' if dry_run else 'NO (Live execution)'}")
+	print(f"Verbose    : {'YES' if args.verbose else 'NO'}")
 	print(f"Log File   : {log_filename}")
 	print("---------------------\n")
 
@@ -614,7 +756,7 @@ def main():
 	hydrus_version = get_hydrus_version(args.api_url, headers)
 	skip_regex_mitigation = hydrus_version is not None and hydrus_version >= 697
 	print(f"Hydrus Client v{hydrus_version}") if hydrus_version is not None else print("Hydrus Client version unknown.")
-	
+
 
 	# 2. Search for matching files
 	if use_regex:
@@ -642,7 +784,8 @@ def main():
 	search_res.raise_for_status()
 	file_ids = search_res.json().get("file_ids", [])
 
-	print(f"Found {len(file_ids)} candidate files.\n")
+	total_files = len(file_ids)
+	print(f"Found {total_files} candidate files.\n")
 
 	log_data = {
 		"timestamp": datetime.now().isoformat(),
@@ -652,7 +795,7 @@ def main():
 		"new_domain": new_domain if mode != "delete" else None,
 		"mode": mode,
 		"summary": {
-			"candidate_files_found": len(file_ids),
+			"candidate_files_found": total_files,
 			"files_modified": 0,
 			"total_urls_added": 0,
 			"total_urls_removed": 0,
@@ -661,8 +804,18 @@ def main():
 		"files": [],
 	}
 
+	tracker = None
+	if not args.verbose and total_files > 0:
+		tracker = ProgressTracker(
+			total=total_files,
+			track_added=track_added,
+			track_removed=track_removed,
+			label="Dry Run" if dry_run else "Migrating",
+		)
+
 	# 3. Process in batches
-	for i in range(0, len(file_ids), args.batch_size):
+	processed_count = 0
+	for i in range(0, total_files, args.batch_size):
 		batch = file_ids[i : i + args.batch_size]
 		meta_res = requests.get(
 			f"{args.api_url}/get_files/file_metadata",
@@ -673,6 +826,7 @@ def main():
 		metadata_list = meta_res.json().get("metadata", [])
 
 		for file_info in metadata_list:
+			processed_count += 1
 			file_hash = file_info["hash"]
 			known_urls = file_info.get("known_urls", [])
 
@@ -696,6 +850,14 @@ def main():
 							replacements_detail.append({"old_url": url, "new_url": new_url})
 
 			if not urls_to_add and not urls_to_delete:
+				if tracker:
+					tracker.update(
+						current=processed_count,
+						modified=log_data["summary"]["files_modified"],
+						added=log_data["summary"]["total_urls_added"],
+						removed=log_data["summary"]["total_urls_removed"],
+						errors=log_data["summary"]["errors"],
+					)
 				continue
 
 			file_entry = {
@@ -714,7 +876,8 @@ def main():
 					file_entry["action"] = "error"
 					file_entry["error"] = str(e)
 					log_data["summary"]["errors"] += 1
-					print(f"[ERROR] Failed updating {file_hash}: {e}")
+					if args.verbose:
+						print(f"[ERROR] Failed updating {file_hash}: {e}")
 
 			log_data["files"].append(file_entry)
 			if file_entry["action"] != "error":
@@ -722,9 +885,27 @@ def main():
 				log_data["summary"]["total_urls_added"] += len(urls_to_add)
 				log_data["summary"]["total_urls_removed"] += len(urls_to_delete)
 
-				tag = "[DRY RUN]" if dry_run else "[UPDATED]"
-				print(f"{tag} {file_hash} | +{len(urls_to_add)} added, -{len(urls_to_delete)} removed")
+				if args.verbose:
+					tag = "[DRY RUN]" if dry_run else "[UPDATED]"
+					print(f"{tag} {file_hash} | +{len(urls_to_add)} added, -{len(urls_to_delete)} removed")
 
+			if tracker:
+				tracker.update(
+					current=processed_count,
+					modified=log_data["summary"]["files_modified"],
+					added=log_data["summary"]["total_urls_added"],
+					removed=log_data["summary"]["total_urls_removed"],
+					errors=log_data["summary"]["errors"],
+				)
+
+	if tracker:
+		tracker.finish(
+			current=processed_count,
+			modified=log_data["summary"]["files_modified"],
+			added=log_data["summary"]["total_urls_added"],
+			removed=log_data["summary"]["total_urls_removed"],
+			errors=log_data["summary"]["errors"],
+		)
 
 	# 4. Calculate Dry Run Averages & Outliers
 	modified_count = log_data["summary"]["files_modified"]
@@ -781,11 +962,19 @@ def main():
 		outliers = analysis["outlier_files"]
 		if outliers:
 			print(f"\nFiles differing from the rounded average ({len(outliers)} found):")
-			print_details(outliers,track_removed=track_removed,track_added=track_added)
+			if args.verbose:
+				print_details(outliers, track_removed=track_removed, track_added=track_added)
+			else:
+				try:
+					show_outliers = input("Print anomaly details anyway? [Y/N]: ").strip().lower()
+				except (KeyboardInterrupt, EOFError):
+					show_outliers = ""
+				if show_outliers in ("y", "yes"):
+					print_details(outliers, track_removed=track_removed, track_added=track_added)
 		else:
 			print("\nAll files match the rounded average! No outliers found.")
 
-	
+
 	print("\n--- Configuration ---")
 	print(f"API URL    : {args.api_url}")
 	print(f"Match Type : {'REGEX' if use_regex else 'DOMAIN'}")
@@ -800,18 +989,19 @@ def main():
 	print(f"URLs {'that would be ' if dry_run else ''}removed   : {log_data['summary']['total_urls_removed']}")
 	if log_data["summary"]["errors"]:
 		print(f"Errors encountered    : {log_data['summary']['errors']}")
-	
-	analysis = log_data["analysis"]
-	print(f"Avg URLs added/file   : {analysis['average_urls_added_per_file']:.5f} (expected whole number: {analysis['rounded_average_urls_added']})")
-	if track_removed:
-		print(f"Avg URLs removed/file : {analysis['average_urls_removed_per_file']:.5f} (expected whole number: {analysis['rounded_average_urls_removed']})")
-	
-	outliers = analysis["outlier_files"]
-	if outliers:
-		print(f"{len(outliers)} files differing from the rounded average found")
-	else:
-		print("All files match the rounded average! No outliers found.")
-	
+
+	if modified_count > 0:
+		analysis = log_data["analysis"]
+		print(f"Avg URLs added/file   : {analysis['average_urls_added_per_file']:.5f} (expected whole number: {analysis['rounded_average_urls_added']})")
+		if track_removed:
+			print(f"Avg URLs removed/file : {analysis['average_urls_removed_per_file']:.5f} (expected whole number: {analysis['rounded_average_urls_removed']})")
+
+		outliers = analysis["outlier_files"]
+		if outliers:
+			print(f"{len(outliers)} files differing from the rounded average found")
+		else:
+			print("All files match the rounded average! No outliers found.")
+
 	print(f"\nFull log saved to     : {log_filename}")
 
 	# 6. Explicit confirmation prompt to execute live run after a dry run
@@ -833,7 +1023,7 @@ def main():
 			while True:
 				confirmation = input("\nTo preview all changes, type 'print', or to apply these exact changes to Hydrus now, type 'yes, run' (anything else will cancel): ").strip().lower()
 				if confirmation == "print":
-					print_details(log_data["files"])
+					print_details(log_data["files"], track_removed=track_removed, track_added=track_added)
 				else:
 					break
 		except (KeyboardInterrupt, EOFError):
@@ -849,8 +1039,9 @@ def main():
 				old_domain=old_domain,
 				new_domain=new_domain,
 				mode=mode,
-				candidate_count=len(file_ids),
+				candidate_count=total_files,
 				log_filename=live_log_filename,
+				verbose=args.verbose,
 			)
 		else:
 			print("\nAborted. No changes were sent to Hydrus.")
