@@ -47,7 +47,7 @@ pip install requests
 
 1. **Have a source that moved to a new domain name**: for many reasons, a website may change their domain name, or multiple sites may use the same structure and have repeat data, so you want URLs to apply to either. Pass that info as `--old-domain oldsite.com --new-domain newsite.com`
 2. **Start with `--dry-run`**: Whenever possible, run with `--dry-run` first. No changes are written to Hydrus until you explicitly type `yes, run` at the confirmation prompt.
-3. **Interactive prompts fill in missing arguments**: Any required options not passed on the CLI (such as `--api-key`, `--mode`, `--old-domain`, or `--new-domain`) will be requested interactively. If neither `--regex` nor `--domain` is passed, the script inspects `--old-domain` and auto-enables regex mode or asks when ambiguous.
+3. **Interactive prompts fill in missing arguments**: Any required options not passed on the CLI (such as `--api-key`, `--mode`, `--old-domain`, or `--new-domain`) will be requested interactively. If neither `--regex` nor `--domain` is passed, the script inspects `--old-domain` and auto-enables regex or domain mode, or asks when ambiguous.
 4. **In-place progress vs. `--verbose`**:
 	* **Default**: Clears and redraws a compact progress block showing current file progress and percentage, ETA, running tally of URLs added/removed, average URLs added/removed per modified file (1 decimal place, e.g., `1.5`), and error count. During the anomaly check, if outliers are found, it asks whether you want to print them.
 	* **Verbose (`--verbose`)**: Prints every file update/error line as it runs and prints all outlier details automatically.
@@ -60,7 +60,7 @@ pip install requests
 
 ## Example Commands
 
-### 1. Simple Domain Addition (Dry Run First)
+### 1. Simple Domain Addition
 
 Finds files with known URLs on `oldsite.com` (including subdomains like `static.oldsite.com`) and adds `newsite.org` URLs alongside the existing ones:
 
@@ -89,15 +89,15 @@ python Hydrus_migrate_urls.py \
 
 ```
 
-### 2. Regex URL Replacement
+### 2. Malformed URL Replacement
 
-Uses named capture groups to fix malformed URLs (such as `http:/domain.net/...` mis-parsed onto a host) and replaces them with the cleaned URL while removing the old one:
+Uses named capture groups to fix malformed URLs (such as `http:/domain.net/...` mis-parsed onto a host as `https://domain.net/http:/domain.net/...`) and replaces them with the cleaned URL while removing the old one:
 
 ```bash
 python Hydrus_migrate_urls.py \
   --api-key "YOUR_64_CHAR_API_KEY" \
   --regex \
-  --old-domain "(?P<baddomain>^https?://[^/]+/(posts/)?-)(?P<https>https?:/)(/)?(?P<origurl>.*$)" \
+  --old-domain "(?P<baddomain>^https?://domain\.net/(posts/)?-)(?P<https>https?:/)(/)?(?P<origurl>.*$)" \
   --new-domain "\g<https>/\g<origurl>" \
   --mode replace \
   --dry-run
@@ -137,3 +137,4 @@ python Hydrus_migrate_urls.py \
 * **Duplicate URLs & case sensitivity**: In `add` and `replace` modes, a transformed URL is only queued for addition if the exact string is not already in `known_urls` or `urls_to_add`. Keep in mind URL casing differences if Hydrus normalizes or stores variants.
 * **Anomaly / outlier check**: After processing, the script computes the average URLs added/removed per modified file and flags files whose counts differ from the half-up rounded average—helpful for catching overly broad regexes or unexpected multi-URL matches before going live.
 * **Backups**: Always back up your Hydrus database before running live migrations or rollbacks on large libraries.
+* **Expected API URL**: The script always assumes that the Hydrus API can be reached at `http://127.0.0.1:45869`. If it is running remotely, on a different port, or otherwise inaccessible via that url, you must pass `--api-url` via the command line, as it is not queried automatically.
