@@ -36,6 +36,7 @@ DEFAULT_API_URL = "http://127.0.0.1:45869"
 DEFAULT_TARGET_TAG_SERVICE = "my tags"
 DEFAULT_HASHES_FILE = "hashes.txt"
 LOG_DIR = Path("hydrus_tag_logs")
+LOW_DB_COUNT_THRESHOLD = 10
 
 # Hydrus /add_tags/add_tags action enum: 0 = add, 1 = delete/remove
 ACTION_ADD = 0
@@ -70,6 +71,8 @@ class HydrusClient:
 				"Accept": "application/json",
 			}
 		)
+		self._tag_count_cache: dict[str, int] = {}
+		self._sibling_cache: dict[str, str | None] = {}
 
 	def _get(self, path: str, params: dict[str, str] | None = None) -> dict:
 		url = f"{self.base_url}{path}"
@@ -144,6 +147,66 @@ class HydrusClient:
 		resp = self.session.get(url, timeout=self.timeout)
 		self._raise_helpful(resp, "/get_files/search_files")
 		return resp.json().get("file_ids", [])
+
+	def get_tag_file_count(self, tag: str) -> int:
+		if tag in self._tag_count_cache:
+			return self._tag_count_cache[tag]
+		file_ids = self.search_file_ids([tag])
+		count = len(file_ids)
+		self._tag_count_cache[tag] = count
+		return count
+
+	def get_direct_sibling(self, tag: str) -> str | None:
+		"""
+		Queries /add_tags/get_siblings_and_parents for `tag` and returns the
+		resolved `ideal_tag` if one exists and differs from `tag`, otherwise None.
+		"""
+		if tag in self._sibling_cache:
+			return self._sibling_cache[tag]
+
+		data = self._get(
+			"/add_tags/get_siblings_and_parents",
+			params={"tags": json.dumps([tag])},
+		)
+
+		replacement: str | None = None
+		if isinstance(data, dict):
+			tags_map = data.get("tags")
+			entry = None
+			if isinstance(tags_map, dict):
+				entry = tags_map.get(tag) or tags_map.get(json.dumps([tag]))
+
+			if isinstance(entry, dict):
+				# Direct ideal_tag on entry (fallback)
+				direct_ideal = entry.get("ideal_tag")
+				if isinstance(direct_ideal, str) and direct_ideal.strip() and direct_ideal.strip() != tag:
+					replacement = direct_ideal.strip()
+				else:
+					# Per-service dicts: {service_hex_id: {'ideal_tag': '...', ...}}
+					for service_info in entry.values():
+						if not isinstance(service_info, dict):
+							continue
+						ideal = service_info.get("ideal_tag")
+						if isinstance(ideal, str) and ideal.strip() and ideal.strip() != tag:
+							replacement = ideal.strip()
+							break
+
+		self._sibling_cache[tag] = replacement
+		return replacement
+
+	def resolve_sibling_chain(self, tag: str, max_hops: int = 10) -> str:
+		"""
+		Follows sibling mappings until no further sibling exists (with cycle guard).
+		"""
+		current = tag
+		visited: set[str] = {current}
+		for _ in range(max_hops):
+			nxt = self.get_direct_sibling(current)
+			if not nxt or nxt in visited:
+				break
+			visited.add(nxt)
+			current = nxt
+		return current
 
 	def fetch_metadata(
 		self,
@@ -676,6 +739,68 @@ def derive_tags_for_file(
 	return matched_sources, rendered_all, added
 
 
+def apply_siblings_to_ops(
+	client: HydrusClient,
+	matched_ops: list[dict],
+	all_file_existing_tags: dict[str, set[str]],
+	*,
+	can_edit_tags: bool,
+) -> tuple[list[dict], list[dict]]:
+	"""
+	For each proposed tag on each file, checks if Hydrus defines a sibling replacement.
+	Skips sibling queries when `can_edit_tags` is False (e.g., forced dry-run key).
+	Returns (updated_ops, sibling_substitutions_log).
+	"""
+	if not can_edit_tags:
+		print(
+			f"Skipping sibling lookup: API key lacks permission {PERM_EDIT_TAGS} "
+			f"(Edit File Tags) required by /add_tags/get_siblings_and_parents."
+		)
+		updated_ops: list[dict] = []
+		for op in matched_ops:
+			copied = dict(op)
+			copied.setdefault("raw_rendered_tags", list(op["rendered_tags"]))
+			updated_ops.append(copied)
+		return updated_ops, []
+
+	substitutions: list[dict] = []
+	updated_ops: list[dict] = []
+
+	for op in matched_ops:
+		file_hash = op["hash"]
+		existing_set = all_file_existing_tags.get(file_hash, set())
+		resolved_rendered: list[str] = []
+		resolved_added: list[str] = []
+		seen_rendered: set[str] = set()
+		seen_added: set[str] = set()
+
+		for raw_tag in op["rendered_tags"]:
+			ideal_tag = client.resolve_sibling_chain(raw_tag)
+			if ideal_tag != raw_tag:
+				substitutions.append(
+					{
+						"hash": file_hash,
+						"original_tag": raw_tag,
+						"sibling_tag": ideal_tag,
+					}
+				)
+			if ideal_tag not in seen_rendered:
+				seen_rendered.add(ideal_tag)
+				resolved_rendered.append(ideal_tag)
+			if ideal_tag not in existing_set and ideal_tag not in seen_added:
+				seen_added.add(ideal_tag)
+				resolved_added.append(ideal_tag)
+
+		updated_op = dict(op)
+		updated_op["raw_rendered_tags"] = op["rendered_tags"]
+		updated_op["rendered_tags"] = resolved_rendered
+		updated_op["added_tags"] = resolved_added
+		updated_op["already_present_count"] = len(resolved_rendered) - len(resolved_added)
+		updated_ops.append(updated_op)
+
+	return updated_ops, substitutions
+
+
 def tag_shape_signature(tags: list[str]) -> tuple[str, ...]:
 	namespaces: list[str] = []
 	for t in sorted(tags):
@@ -687,13 +812,17 @@ def tag_shape_signature(tags: list[str]) -> tuple[str, ...]:
 
 
 def detect_anomalies(
+	client: HydrusClient,
 	unmatched_hashes: list[str],
 	planned_ops: list[dict],
+	*,
+	low_count_threshold: int = LOW_DB_COUNT_THRESHOLD,
 ) -> dict:
 	"""
 	Detects:
 	  - Files that failed to match --tag-pattern (when source_mode is not a preliminary regex search)
 	  - Matched files whose rendered tag structure differs from the majority output shape
+	  - Proposed tags that appear in fewer than `low_count_threshold` files in Hydrus DB
 	"""
 	shape_counts: Counter[tuple[str, ...]] = Counter(
 		tag_shape_signature(op["rendered_tags"]) for op in planned_ops
@@ -715,20 +844,42 @@ def detect_anomalies(
 					}
 				)
 
+	unique_proposed_tags: list[str] = []
+	seen_tags: set[str] = set()
+	for op in planned_ops:
+		for t in op["added_tags"]:
+			if t not in seen_tags:
+				seen_tags.add(t)
+				unique_proposed_tags.append(t)
+
+	low_count_tags: list[dict] = []
+	tag_db_counts: dict[str, int] = {}
+	for t in unique_proposed_tags:
+		db_count = client.get_tag_file_count(t)
+		tag_db_counts[t] = db_count
+		if db_count < low_count_threshold:
+			low_count_tags.append({"tag": t, "db_file_count": db_count})
+
 	return {
 		"unmatched_count": len(unmatched_hashes),
 		"unmatched_hashes": unmatched_hashes,
 		"bulk_shape": list(bulk_shape),
 		"outlier_count": len(outlier_ops),
 		"outlier_ops": outlier_ops,
+		"low_count_threshold": low_count_threshold,
+		"low_count_tag_count": len(low_count_tags),
+		"low_count_tags": low_count_tags,
+		"proposed_tag_db_counts": tag_db_counts,
 	}
 
 
 def display_anomalies(anomalies: dict) -> None:
 	unmatched = anomalies["unmatched_hashes"]
 	outliers = anomalies["outlier_ops"]
+	low_count_tags = anomalies["low_count_tags"]
+	threshold = anomalies["low_count_threshold"]
 
-	if not unmatched and not outliers:
+	if not unmatched and not outliers and not low_count_tags:
 		print("Anomaly check: No anomalies detected.")
 		return
 
@@ -752,6 +903,16 @@ def display_anomalies(anomalies: dict) -> None:
 			)
 		if len(outliers) > 10:
 			print(f"    ... and {len(outliers) - 10} more.")
+
+	if low_count_tags:
+		print(
+			f"- Low DB occurrence tags ({len(low_count_tags)}): proposed tag appears in "
+			f"less than {threshold} files in Hydrus."
+		)
+		for item in low_count_tags[:15]:
+			print(f"    '{item['tag']}' -> {item['db_file_count']} file(s) in DB")
+		if len(low_count_tags) > 15:
+			print(f"    ... and {len(low_count_tags) - 15} more.")
 	print("==========================\n")
 
 
@@ -946,8 +1107,7 @@ def main() -> None:
 	record_unmatched_as_anomaly = source_mode != "search_regex_preliminary"
 	unmatched_hashes: list[str] = []
 	matched_ops: list[dict] = []
-	total_rendered_tags = 0
-	total_added_tags = 0
+	all_file_existing_tags: dict[str, set[str]] = {}
 
 	for meta in metadata_list:
 		file_hash = meta.get("hash")
@@ -962,8 +1122,7 @@ def main() -> None:
 				unmatched_hashes.append(file_hash)
 			continue
 
-		total_rendered_tags += len(rendered_tags)
-		total_added_tags += len(added_tags)
+		all_file_existing_tags[file_hash] = existing
 		matched_ops.append(
 			{
 				"hash": file_hash,
@@ -974,14 +1133,30 @@ def main() -> None:
 			}
 		)
 
+	matched_ops, sibling_substitutions = apply_siblings_to_ops(
+		client,
+		matched_ops,
+		all_file_existing_tags,
+		can_edit_tags=api_status["can_edit_tags"],
+	)
+	if sibling_substitutions:
+		print(f"Resolved {len(sibling_substitutions)} tag(s) to their sibling replacements.")
+
+	total_rendered_tags = sum(len(op["rendered_tags"]) for op in matched_ops)
 	ops_with_new_tags = [op for op in matched_ops if op["added_tags"]]
+	total_added_tags = sum(len(op["added_tags"]) for op in ops_with_new_tags)
 
 	print(
 		f"Matched {len(matched_ops)} file(s): {total_rendered_tags} tag(s) rendered from templates, "
 		f"{total_added_tags} new tag(s) to add across {len(ops_with_new_tags)} file(s)."
 	)
 
-	anomalies = detect_anomalies(unmatched_hashes, matched_ops)
+	anomalies = detect_anomalies(
+		client,
+		unmatched_hashes,
+		ops_with_new_tags,
+		low_count_threshold=LOW_DB_COUNT_THRESHOLD,
+	)
 	display_anomalies(anomalies)
 
 	if not matched_ops:
@@ -1035,6 +1210,7 @@ def main() -> None:
 		"tag_pattern": pattern_str,
 		"tag_pattern_source": pattern_source,
 		"tag_templates": templates,
+		"sibling_substitutions": sibling_substitutions,
 		"total_files_matched": len(matched_ops),
 		"total_files_with_new_tags": len(ops_with_new_tags),
 		"total_rendered_tags": total_rendered_tags,
