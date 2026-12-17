@@ -145,6 +145,18 @@ class HydrusClient:
 			f"Tag service '{service_name}' not found in Hydrus. Available services: {available}"
 		)
 
+	def get_default_local_file_service_key(self) -> str | None:
+		services_data = self._get("/get_services")
+		services = services_data.get("services", {})
+		if not isinstance(services, dict):
+			return None
+		for service_key, info in services.items():
+			if not isinstance(info, dict):
+				continue
+			if info.get("type") == 2 and isinstance(service_key, str) and service_key.strip():
+				return service_key.strip()
+		return None
+
 	def search_file_ids(self, search_predicates: list[str]) -> list[int]:
 		encoded_tags = quote(json.dumps(search_predicates), safe="")
 		url = f"{self.base_url}/get_files/search_files?tags={encoded_tags}"
@@ -183,7 +195,11 @@ class HydrusClient:
 			if isinstance(entry, dict):
 				# Direct ideal_tag on entry (fallback)
 				direct_ideal = entry.get("ideal_tag")
-				if isinstance(direct_ideal, str) and direct_ideal.strip() and direct_ideal.strip() != tag:
+				if (
+					isinstance(direct_ideal, str)
+					and direct_ideal.strip()
+					and direct_ideal.strip() != tag
+				):
 					replacement = direct_ideal.strip()
 				else:
 					# Per-service dicts: {service_hex_id: {'ideal_tag': '...', ...}}
@@ -285,22 +301,6 @@ class HydrusClient:
 		}
 		self._post("/add_tags/add_tags", payload)
 
-	def get_default_local_file_service_key(self) -> str | None:
-		"""
-		Returns the first local file domain `service_key` from /get_services if present.
-		"""
-		services_data = self._get("/get_services")
-		services = services_data.get("services", {})
-		if not isinstance(services, dict):
-			return None
-		for service_key, info in services.items():
-			if not isinstance(info, dict):
-				continue
-			# Local file domains typically have type 2 ("local file domain")
-			if info.get("type") == 2 and isinstance(service_key, str) and service_key.strip():
-				return service_key.strip()
-		return None
-
 	def create_new_page(
 		self,
 		*,
@@ -353,6 +353,7 @@ class HydrusClient:
 					"hashes": chunk,
 				},
 			)
+
 
 def prompt_if_missing(value: str | None, prompt_text: str, *, required: bool = True) -> str:
 	if value is not None and value.strip() != "":
@@ -450,10 +451,7 @@ def _consume_quantifier(expr: str, pos: int) -> tuple[int, bool]:
 	zero_allowed = False
 	next_pos = pos
 
-	if ch == "*":
-		zero_allowed = True
-		next_pos = pos + 1
-	elif ch == "?":
+	if ch in ("*", "?"):
 		zero_allowed = True
 		next_pos = pos + 1
 	elif ch == "+":
@@ -465,7 +463,11 @@ def _consume_quantifier(expr: str, pos: int) -> tuple[int, bool]:
 			brace_body = expr[pos + 1 : close_brace]
 			# Match {n}, {,m}, {n,}, or {n,m}
 			if re.fullmatch(r"\d*,\d*|\d+", brace_body):
-				if brace_body.startswith(",") or brace_body.startswith("0,") or brace_body == "0":
+				if (
+					brace_body.startswith(",")
+					or brace_body.startswith("0,")
+					or brace_body == "0"
+				):
 					zero_allowed = True
 				next_pos = close_brace + 1
 			else:
@@ -658,24 +660,6 @@ def build_search_predicate(query_text: str) -> tuple[str, str]:
 	return "search_standard", cleaned
 
 
-def parse_hash_lines(raw_text: str) -> list[str]:
-	valid_hashes: list[str] = []
-	invalid_lines: list[str] = []
-	for line in raw_text.splitlines():
-		item = strip_accidental_outer_quotes(line).lower()
-		if not item or item.startswith("#"):
-			continue
-		if SHA256_RE.match(item):
-			valid_hashes.append(item)
-		else:
-			invalid_lines.append(item)
-	if invalid_lines:
-		raise ValueError(
-			f"Found non-SHA256 hash lines ({len(invalid_lines)}): {invalid_lines[:5]}"
-		)
-	return valid_hashes
-
-
 def _extract_hashes_from_chunk(chunk_text: str) -> tuple[list[str], list[str]]:
 	"""
 	Extracts SHA256 hashes from a line or pasted block.
@@ -793,38 +777,6 @@ def resolve_source(
 	# 4. Otherwise treat as Hydrus search query (standard/wildcard or regex-to-wildcard)
 	mode, predicate = build_search_predicate(trimmed_first)
 	return mode, [predicate], None, trimmed_first
-
-
-def extract_all_tags(file_meta: dict) -> set[str]:
-	tags: set[str] = set()
-	for service_data in file_meta.get("tags", {}).values():
-		for bucket_name in ("storage_tags", "display_tags"):
-			bucket = service_data.get(bucket_name, {})
-			if isinstance(bucket, dict):
-				for tag_list in bucket.values():
-					if isinstance(tag_list, list):
-						tags.update(tag_list)
-	return tags
-
-
-def find_implied_ancestors(
-	client: HydrusClient,
-	file_tags: Iterable[str],
-	*,
-	can_edit_tags: bool,
-) -> set[str]:
-	"""
-	Finds ancestor (parent) tags implied by tags currently on the file via
-	cached per-tag lookups when tag-editing permission is available.
-	"""
-	implied: set[str] = set()
-	if not can_edit_tags:
-		return implied
-
-	for tag in sorted(set(file_tags)):
-		implied.update(client.get_tag_ancestors(tag))
-
-	return implied
 
 
 def _collect_tags_from_bucket(bucket: object) -> set[str]:
@@ -949,81 +901,229 @@ def resolve_proposed_tags_for_file(
 	return final_tags, implied_only_added, substitutions
 
 
-def apply_siblings_to_ops(
+def tag_shape_signature(tags: list[str]) -> tuple[str, ...]:
+	namespaces: list[str] = []
+	for t in sorted(tags):
+		if ":" in t:
+			namespaces.append(t.split(":", 1)[0])
+		else:
+			namespaces.append("<unnamespaced>")
+	return tuple(namespaces)
+
+
+def detect_anomalies(
 	client: HydrusClient,
-	matched_ops: list[dict],
-	file_explicit_tags: dict[str, set[str]],
-	file_implied_tags: dict[str, set[str]],
+	unmatched_hashes: list[str],
+	planned_ops: list[dict],
+	file_existing_tags: dict[str, set[str]] | None = None,
 	*,
-	can_edit_tags: bool,
-) -> tuple[list[dict], list[dict]]:
+	low_count_threshold: int = LOW_DB_COUNT_THRESHOLD,
+) -> dict:
 	"""
-	Resolves proposed tags to their ideal sibling tag if one exists, and only skips
-	adding a tag if it is already EXPLICITLY on the file (allowing tags that were
-	only implied via a parent or sibling to be added explicitly).
+	Detects:
+	  - Files that failed to match --tag-pattern (when source_mode is not a preliminary regex search)
+	  - Matched files whose rendered tag structure differs from the majority output shape
+	  - Proposed tags that appear in fewer than `low_count_threshold` files in Hydrus DB
+	  - Namespace clashes where a proposed tag enters a namespace that already has
+	    different tags on the file (ignoring cases where the file already has the
+	    proposed tag itself), grouped by namespace
 	"""
-	if not can_edit_tags:
-		print(
-			f"Skipping sibling lookup: API key lacks permission {PERM_EDIT_TAGS} "
-			f"(Edit File Tags) required by /add_tags/get_siblings_and_parents."
-		)
-		updated_ops: list[dict] = []
-		for op in matched_ops:
-			copied = dict(op)
-			copied.setdefault("raw_rendered_tags", list(op["rendered_tags"]))
-			updated_ops.append(copied)
-		return updated_ops, []
+	existing_by_hash = file_existing_tags or {}
 
-	substitutions: list[dict] = []
-	updated_ops: list[dict] = []
+	shape_counts: Counter[tuple[str, ...]] = Counter(
+		tag_shape_signature(op["rendered_tags"]) for op in planned_ops
+	)
+	bulk_shape = shape_counts.most_common(1)[0][0] if shape_counts else ()
 
-	for op in matched_ops:
-		file_hash = op["hash"]
-		explicit_set = file_explicit_tags.get(file_hash, set())
-		implied_set = file_implied_tags.get(file_hash, set()) - explicit_set
-
-		resolved_rendered: list[str] = []
-		resolved_added: list[str] = []
-		implied_added: list[str] = []
-		seen_rendered: set[str] = set()
-		seen_added: set[str] = set()
-
-		for raw_tag in op["rendered_tags"]:
-			ideal_tag = client.resolve_sibling_chain(raw_tag)
-			if ideal_tag != raw_tag:
-				substitutions.append(
+	outlier_ops: list[dict] = []
+	if len(planned_ops) >= 2 and bulk_shape:
+		for op in planned_ops:
+			sig = tag_shape_signature(op["rendered_tags"])
+			if sig != bulk_shape:
+				outlier_ops.append(
 					{
-						"hash": file_hash,
-						"original_tag": raw_tag,
-						"sibling_tag": ideal_tag,
-						"was_only_implied": ideal_tag in implied_set,
+						"hash": op["hash"],
+						"rendered_tags": op["rendered_tags"],
+						"added_tags": op["added_tags"],
+						"expected_shape": list(bulk_shape),
+						"actual_shape": list(sig),
 					}
 				)
-			if ideal_tag not in seen_rendered:
-				seen_rendered.add(ideal_tag)
-				resolved_rendered.append(ideal_tag)
-			if ideal_tag not in explicit_set and ideal_tag not in seen_added:
-				seen_added.add(ideal_tag)
-				resolved_added.append(ideal_tag)
-				if ideal_tag in implied_set or raw_tag in implied_set:
-					implied_added.append(ideal_tag)
 
-		updated_op = dict(op)
-		updated_op["raw_rendered_tags"] = op["rendered_tags"]
-		updated_op["rendered_tags"] = resolved_rendered
-		updated_op["added_tags"] = resolved_added
-		updated_op["implied_only_tags_added"] = implied_added
-		updated_op["already_explicit_count"] = len(resolved_rendered) - len(resolved_added)
-		updated_ops.append(updated_op)
+	unique_proposed_tags: list[str] = []
+	seen_tags: set[str] = set()
+	for op in planned_ops:
+		for t in op["added_tags"]:
+			if t not in seen_tags:
+				seen_tags.add(t)
+				unique_proposed_tags.append(t)
 
-	return updated_ops, substitutions
+	low_count_tags: list[dict] = []
+	tag_db_counts: dict[str, int] = {}
+	for t in unique_proposed_tags:
+		db_count = client.get_tag_file_count(t)
+		tag_db_counts[t] = db_count
+		if db_count < low_count_threshold:
+			low_count_tags.append({"tag": t, "db_file_count": db_count})
+
+	clashes_by_ns: dict[str, list[dict]] = {}
+	total_clash_entries = 0
+	for op in planned_ops:
+		file_hash = op.get("hash")
+		if not file_hash:
+			continue
+		file_tags = existing_by_hash.get(file_hash, set())
+		for proposed in op.get("added_tags", []):
+			if ":" not in proposed:
+				continue
+			if proposed in file_tags:
+				continue
+			ns, _ = proposed.split(":", 1)
+			prefix = f"{ns}:"
+			conflicting_existing = sorted(
+				t for t in file_tags if t.startswith(prefix) and t != proposed
+			)
+			if conflicting_existing:
+				clashes_by_ns.setdefault(ns, []).append(
+					{
+						"hash": file_hash,
+						"proposed_tag": proposed,
+						"existing_tags": conflicting_existing,
+					}
+				)
+				total_clash_entries += 1
+
+	grouped_namespace_clashes: dict[str, list[dict]] = {
+		ns: clashes_by_ns[ns] for ns in sorted(clashes_by_ns.keys())
+	}
+
+	return {
+		"unmatched_count": len(unmatched_hashes),
+		"unmatched_hashes": unmatched_hashes,
+		"bulk_shape": list(bulk_shape),
+		"outlier_count": len(outlier_ops),
+		"outlier_ops": outlier_ops,
+		"low_count_threshold": low_count_threshold,
+		"low_count_tag_count": len(low_count_tags),
+		"low_count_tags": low_count_tags,
+		"proposed_tag_db_counts": tag_db_counts,
+		"namespace_clash_count": total_clash_entries,
+		"namespace_clashes_by_namespace": grouped_namespace_clashes,
+	}
+
+
+def display_anomalies(anomalies: dict) -> None:
+	unmatched = anomalies["unmatched_hashes"]
+	outliers = anomalies["outlier_ops"]
+	low_count_tags = anomalies["low_count_tags"]
+	threshold = anomalies["low_count_threshold"]
+	clashes_by_ns = anomalies.get("namespace_clashes_by_namespace", {})
+	total_clashes = anomalies.get("namespace_clash_count", 0)
+
+	if not unmatched and not outliers and not low_count_tags and not total_clashes:
+		print("Anomaly check: No anomalies detected.")
+		return
+
+	print("\n=== ANOMALIES DETECTED ===")
+	if unmatched:
+		print(f"- Unmatched files ({len(unmatched)}): no tag matched --tag-pattern.")
+		for h in unmatched[:10]:
+			print(f"    {h}")
+		if len(unmatched) > 10:
+			print(f"    ... and {len(unmatched) - 10} more.")
+
+	if outliers:
+		print(
+			f"- Output shape outliers ({len(outliers)}): rendered tag structure differs from "
+			f"majority structure {anomalies['bulk_shape']}."
+		)
+		for item in outliers[:10]:
+			print(
+				f"    {item['hash']} -> rendered {item['rendered_tags']} "
+				f"(shape {item['actual_shape']} vs bulk {item['expected_shape']})"
+			)
+		if len(outliers) > 10:
+			print(f"    ... and {len(outliers) - 10} more.")
+
+	if low_count_tags:
+		print(
+			f"- Low DB occurrence tags ({len(low_count_tags)}): proposed tag appears in "
+			f"less than {threshold} files in Hydrus."
+		)
+		for item in low_count_tags[:15]:
+			print(f"    '{item['tag']}' -> {item['db_file_count']} file(s) in DB")
+		if len(low_count_tags) > 15:
+			print(f"    ... and {len(low_count_tags) - 15} more.")
+
+	if clashes_by_ns:
+		print(
+			f"- Namespace clashes ({total_clashes} across {len(clashes_by_ns)} namespace(s)):"
+		)
+		for ns, entries in clashes_by_ns.items():
+			print(f"    [{ns}] ({len(entries)} file(s)):")
+			for item in entries[:10]:
+				print(
+					f"      {item['hash']}: proposing '{item['proposed_tag']}', "
+					f"already has {item['existing_tags']}"
+				)
+			if len(entries) > 10:
+				print(f"      ... and {len(entries) - 10} more in '{ns}'.")
+
+	print("==========================\n")
+
+
+def collect_anomaly_buckets(anomalies: dict, matched_ops: list[dict]) -> dict[str, list[str]]:
+	"""
+	Returns ordered unique hashes grouped by anomaly type:
+	  - "all": union of all anomaly hashes
+	  - "unmatched": unmatched files
+	  - "shape": output shape outliers
+	  - "low_count": files with proposed tags below DB count threshold
+	  - "ns_clash:<ns>": files with namespace clashes for `<ns>`
+	"""
+	buckets: dict[str, list[str]] = {}
+	seen_by_bucket: dict[str, set[str]] = {}
+
+	def _add(bucket_name: str, h: str | None) -> None:
+		if not h:
+			return
+		seen = seen_by_bucket.setdefault(bucket_name, set())
+		if h not in seen:
+			seen.add(h)
+			buckets.setdefault(bucket_name, []).append(h)
+
+	for h in anomalies.get("unmatched_hashes", []):
+		_add("unmatched", h)
+		_add("all", h)
+
+	for item in anomalies.get("outlier_ops", []):
+		h = item.get("hash")
+		_add("shape", h)
+		_add("all", h)
+
+	low_tags = {
+		entry.get("tag")
+		for entry in anomalies.get("low_count_tags", [])
+		if entry.get("tag")
+	}
+	if low_tags:
+		for op in matched_ops:
+			if any(t in low_tags for t in op.get("added_tags", [])):
+				h = op.get("hash")
+				_add("low_count", h)
+				_add("all", h)
+
+	for ns, entries in anomalies.get("namespace_clashes_by_namespace", {}).items():
+		key = f"ns_clash:{ns}"
+		for entry in entries:
+			h = entry.get("hash")
+			_add(key, h)
+			_add("all", h)
+
+	return buckets
 
 
 def collect_anomaly_hashes(anomalies: dict, matched_ops: list[dict]) -> list[str]:
-	"""
-	Collects unique file hashes associated with any detected anomalies:
-	unmatched files, output-shape outliers, or files with low-DB-count tags.
-	"""
 	seen: set[str] = set()
 	ordered: list[str] = []
 
@@ -1037,6 +1137,10 @@ def collect_anomaly_hashes(anomalies: dict, matched_ops: list[dict]) -> list[str
 
 	for item in anomalies.get("outlier_ops", []):
 		_add(item.get("hash"))
+
+	for entries in anomalies.get("namespace_clashes_by_namespace", {}).values():
+		for entry in entries:
+			_add(entry.get("hash"))
 
 	low_tags = {
 		entry.get("tag")
@@ -1112,121 +1216,6 @@ def offer_client_pages(
 			if page_key:
 				client.add_hashes_to_page(page_key, anomaly_hashes)
 			print(f"Opened page in Hydrus with {len(anomaly_hashes)} anomaly hash(es).")
-
-
-def tag_shape_signature(tags: list[str]) -> tuple[str, ...]:
-	namespaces: list[str] = []
-	for t in sorted(tags):
-		if ":" in t:
-			namespaces.append(t.split(":", 1)[0])
-		else:
-			namespaces.append("<unnamespaced>")
-	return tuple(namespaces)
-
-
-def detect_anomalies(
-	client: HydrusClient,
-	unmatched_hashes: list[str],
-	planned_ops: list[dict],
-	*,
-	low_count_threshold: int = LOW_DB_COUNT_THRESHOLD,
-) -> dict:
-	"""
-	Detects:
-	  - Files that failed to match --tag-pattern (when source_mode is not a preliminary regex search)
-	  - Matched files whose rendered tag structure differs from the majority output shape
-	  - Proposed tags that appear in fewer than `low_count_threshold` files in Hydrus DB
-	"""
-	shape_counts: Counter[tuple[str, ...]] = Counter(
-		tag_shape_signature(op["rendered_tags"]) for op in planned_ops
-	)
-	bulk_shape = shape_counts.most_common(1)[0][0] if shape_counts else ()
-
-	outlier_ops: list[dict] = []
-	if len(planned_ops) >= 2 and bulk_shape:
-		for op in planned_ops:
-			sig = tag_shape_signature(op["rendered_tags"])
-			if sig != bulk_shape:
-				outlier_ops.append(
-					{
-						"hash": op["hash"],
-						"rendered_tags": op["rendered_tags"],
-						"added_tags": op["added_tags"],
-						"expected_shape": list(bulk_shape),
-						"actual_shape": list(sig),
-					}
-				)
-
-	unique_proposed_tags: list[str] = []
-	seen_tags: set[str] = set()
-	for op in planned_ops:
-		for t in op["added_tags"]:
-			if t not in seen_tags:
-				seen_tags.add(t)
-				unique_proposed_tags.append(t)
-
-	low_count_tags: list[dict] = []
-	tag_db_counts: dict[str, int] = {}
-	for t in unique_proposed_tags:
-		db_count = client.get_tag_file_count(t)
-		tag_db_counts[t] = db_count
-		if db_count < low_count_threshold:
-			low_count_tags.append({"tag": t, "db_file_count": db_count})
-
-	return {
-		"unmatched_count": len(unmatched_hashes),
-		"unmatched_hashes": unmatched_hashes,
-		"bulk_shape": list(bulk_shape),
-		"outlier_count": len(outlier_ops),
-		"outlier_ops": outlier_ops,
-		"low_count_threshold": low_count_threshold,
-		"low_count_tag_count": len(low_count_tags),
-		"low_count_tags": low_count_tags,
-		"proposed_tag_db_counts": tag_db_counts,
-	}
-
-
-def display_anomalies(anomalies: dict) -> None:
-	unmatched = anomalies["unmatched_hashes"]
-	outliers = anomalies["outlier_ops"]
-	low_count_tags = anomalies["low_count_tags"]
-	threshold = anomalies["low_count_threshold"]
-
-	if not unmatched and not outliers and not low_count_tags:
-		print("Anomaly check: No anomalies detected.")
-		return
-
-	print("\n=== ANOMALIES DETECTED ===")
-	if unmatched:
-		print(f"- Unmatched files ({len(unmatched)}): no tag matched --tag-pattern.")
-		for h in unmatched[:10]:
-			print(f"    {h}")
-		if len(unmatched) > 10:
-			print(f"    ... and {len(unmatched) - 10} more.")
-
-	if outliers:
-		print(
-			f"- Output shape outliers ({len(outliers)}): rendered tag structure differs from "
-			f"majority structure {anomalies['bulk_shape']}."
-		)
-		for item in outliers[:10]:
-			print(
-				f"    {item['hash']} -> rendered {item['rendered_tags']} "
-				f"(shape {item['actual_shape']} vs bulk {item['expected_shape']})"
-			)
-		if len(outliers) > 10:
-			print(f"    ... and {len(outliers) - 10} more.")
-
-	if low_count_tags:
-		print(
-			f"- Low DB occurrence tags ({len(low_count_tags)}): proposed tag appears in "
-			f"less than {threshold} files in Hydrus."
-		)
-		for item in low_count_tags[:15]:
-			print(f"    '{item['tag']}' -> {item['db_file_count']} file(s) in DB")
-		if len(low_count_tags) > 15:
-			print(f"    ... and {len(low_count_tags) - 15} more.")
-	print("==========================\n")
 
 
 def prompt_explicit_apply(num_files: int, *, dry_run_only: bool) -> bool:
@@ -1384,7 +1373,9 @@ def main() -> None:
 		run_rollback(client, Path(args.rollback_log), script_dir)
 		return
 
-	client.verify_tag_service(target_service)
+	tag_service_info = client.verify_tag_service(target_service)
+	tag_service_key = tag_service_info["service_key"]
+	file_service_key = client.get_default_local_file_service_key()
 
 	# 1. Resolve Source FIRST (prompting interactively if neither --hashes nor --search-tag is given)
 	source_mode, predicates, hashes, effective_search_query = resolve_source(
@@ -1421,6 +1412,7 @@ def main() -> None:
 	unmatched_hashes: list[str] = []
 	matched_ops: list[dict] = []
 	sibling_substitutions: list[dict] = []
+	file_present_tags: dict[str, set[str]] = {}
 
 	for meta in metadata_list:
 		file_hash = meta.get("hash")
@@ -1436,6 +1428,8 @@ def main() -> None:
 			if record_unmatched_as_anomaly:
 				unmatched_hashes.append(file_hash)
 			continue
+
+		file_present_tags[file_hash] = explicit_set | all_reported_set
 
 		added_tags, implied_only_added, file_subs = resolve_proposed_tags_for_file(
 			client,
@@ -1475,12 +1469,11 @@ def main() -> None:
 		client,
 		unmatched_hashes,
 		ops_with_new_tags,
+		file_present_tags,
 		low_count_threshold=LOW_DB_COUNT_THRESHOLD,
 	)
 	display_anomalies(anomalies)
-	tag_service_info = client.verify_tag_service(target_service)
-	tag_service_key = tag_service_info["service_key"]
-	file_service_key = client.get_default_local_file_service_key()
+
 	anomaly_hashes = collect_anomaly_hashes(anomalies, matched_ops)
 	offer_client_pages(
 		client,
