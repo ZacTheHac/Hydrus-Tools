@@ -312,20 +312,20 @@ class HydrusClient:
 		tag_service_key: str | None = None,
 		focus_page: bool = True,
 	) -> str | None:
-		"""
-		Creates a new page in the Hydrus GUI via POST /manage_pages/new_page
-		and returns its `page_key` if present in the response.
-		"""
+		effective_tags: list[str] = list(tags) if tags else []
+		if hashes:
+			unique_hashes = list(dict.fromkeys(h.strip() for h in hashes if h and h.strip()))
+			if unique_hashes:
+				effective_tags.append(f"system:hash is in {', '.join(unique_hashes)}")
+
 		payload: dict = {
 			"page_type": page_type,
 			"focus_page": focus_page,
 		}
 		if page_name:
 			payload["page_name"] = page_name
-		if tags is not None:
-			payload["tags"] = tags
-		if hashes is not None:
-			payload["hashes"] = hashes
+		if effective_tags:
+			payload["tags"] = effective_tags
 		if file_service_key:
 			payload["file_service_key"] = file_service_key
 		if tag_service_key:
@@ -337,22 +337,6 @@ class HydrusClient:
 			if isinstance(page_key, str) and page_key.strip():
 				return page_key.strip()
 		return None
-
-	def add_hashes_to_page(self, page_key: str, hashes: list[str]) -> None:
-		"""
-		Adds file hashes to an existing GUI page via POST /manage_pages/add_files.
-		"""
-		if not page_key or not hashes:
-			return
-		for idx in range(0, len(hashes), 250):
-			chunk = hashes[idx : idx + 250]
-			self._post(
-				"/manage_pages/add_files",
-				{
-					"page_key": page_key,
-					"hashes": chunk,
-				},
-			)
 
 
 def prompt_if_missing(value: str | None, prompt_text: str, *, required: bool = True) -> str:
@@ -943,6 +927,7 @@ def detect_anomalies(
 				outlier_ops.append(
 					{
 						"hash": op["hash"],
+						"matched_tags": op.get("matched_tags", []),
 						"rendered_tags": op["rendered_tags"],
 						"added_tags": op["added_tags"],
 						"expected_shape": list(bulk_shape),
@@ -987,6 +972,7 @@ def detect_anomalies(
 				clashes_by_ns.setdefault(ns, []).append(
 					{
 						"hash": file_hash,
+						"matched_tags": op.get("matched_tags", []),
 						"proposed_tag": proposed,
 						"existing_tags": conflicting_existing,
 					}
@@ -1038,8 +1024,9 @@ def display_anomalies(anomalies: dict) -> None:
 			f"majority structure {anomalies['bulk_shape']}."
 		)
 		for item in outliers[:10]:
+			matched_label = ", ".join(item.get("matched_tags") or []) or item["hash"]
 			print(
-				f"    {item['hash']} -> rendered {item['rendered_tags']} "
+				f"    [{matched_label}] -> rendered {item['rendered_tags']} "
 				f"(shape {item['actual_shape']} vs bulk {item['expected_shape']})"
 			)
 		if len(outliers) > 10:
@@ -1062,8 +1049,9 @@ def display_anomalies(anomalies: dict) -> None:
 		for ns, entries in clashes_by_ns.items():
 			print(f"    [{ns}] ({len(entries)} file(s)):")
 			for item in entries[:10]:
+				matched_label = ", ".join(item.get("matched_tags") or []) or item["hash"]
 				print(
-					f"      {item['hash']}: proposing '{item['proposed_tag']}', "
+					f"      [{matched_label}]: proposing '{item['proposed_tag']}', "
 					f"already has {item['existing_tags']}"
 				)
 			if len(entries) > 10:
@@ -1163,6 +1151,7 @@ def offer_client_pages(
 	predicates: list[str] | None,
 	ops_with_new_tags: list[dict],
 	anomaly_hashes: list[str],
+	anomalies: dict | None = None,
 	tag_service_key: str,
 	file_service_key: str | None = None,
 ) -> None:
@@ -1184,56 +1173,128 @@ def offer_client_pages(
 				)
 				print(f"Opened search page in Hydrus for {predicates}.")
 			else:
-				page_key = client.create_new_page(
+				client.create_new_page(
 					page_type=6,
-					page_name="regex tagger: matched files",
+					page_name="regex tagger: new tags",
 					hashes=target_hashes,
 					file_service_key=file_service_key,
 					tag_service_key=tag_service_key,
 					focus_page=True,
 				)
-				if page_key:
-					client.add_hashes_to_page(page_key, target_hashes)
-				print(f"Opened page in Hydrus with {len(target_hashes)} matched file hash(es).")
+				print(
+					f"Opened search page in Hydrus with system:hash predicate "
+					f"for {len(target_hashes)} matched file(s)."
+				)
 
 	if anomaly_hashes:
-		ans = (
-			input(
-				f"Open a page in Hydrus for {len(anomaly_hashes)} anomalous file hash(es)? [y/N]: "
+		buckets = collect_anomaly_buckets(anomalies or {}, ops_with_new_tags)
+		prompts: list[tuple[str, str, list[str]]] = []
+		if buckets.get("all"):
+			prompts.append(("all", "ALL anomalies", buckets["all"]))
+		if buckets.get("unmatched"):
+			prompts.append(("unmatched", "unmatched file anomalies", buckets["unmatched"]))
+		if buckets.get("shape"):
+			prompts.append(("shape", "tag structure / shape anomalies", buckets["shape"]))
+		if buckets.get("low_count"):
+			prompts.append(("low_count", "low DB occurrence anomalies", buckets["low_count"]))
+		for bucket_key, h_list in buckets.items():
+			if bucket_key.startswith("ns_clash:") and h_list:
+				ns = bucket_key.split(":", 1)[1]
+				prompts.append((bucket_key, f"'{ns}' namespace clash anomalies", h_list))
+
+		for _, label, h_list in prompts:
+			ans = (
+				input(f"Open a page in Hydrus for {label} ({len(h_list)} file(s))? [y/N]: ")
+				.strip()
+				.lower()
 			)
-			.strip()
-			.lower()
-		)
-		if ans in ("y", "yes"):
-			page_key = client.create_new_page(
-				page_type=6,
-				page_name="regex tagger: anomalies",
-				hashes=anomaly_hashes,
-				file_service_key=file_service_key,
-				tag_service_key=tag_service_key,
-				focus_page=True,
-			)
-			if page_key:
-				client.add_hashes_to_page(page_key, anomaly_hashes)
-			print(f"Opened page in Hydrus with {len(anomaly_hashes)} anomaly hash(es).")
+			if ans in ("y", "yes"):
+				client.create_new_page(
+					page_type=6,
+					page_name=f"regex tagger: {label}",
+					hashes=h_list,
+					file_service_key=file_service_key,
+					tag_service_key=tag_service_key,
+					focus_page=True,
+				)
+				print(
+					f"Opened search page in Hydrus for {label} "
+					f"({len(h_list)} file(s) via system:hash)."
+				)
 
 
-def prompt_explicit_apply(num_files: int, *, dry_run_only: bool) -> bool:
+def filter_non_anomalous_ops(ops_with_new_tags: list[dict], anomalies: dict) -> list[dict]:
+	"""
+	Filters `ops_with_new_tags` down to only clean/non-anomalous operations:
+	  - Excludes files flagged as output-shape outliers
+	  - Excludes files flagged with namespace clashes
+	  - Strips any proposed tag flagged as a low-DB-occurrence anomaly
+	"""
+	outlier_hashes = {
+		item.get("hash") for item in anomalies.get("outlier_ops", []) if item.get("hash")
+	}
+	clash_hashes: set[str] = set()
+	for entries in anomalies.get("namespace_clashes_by_namespace", {}).values():
+		for entry in entries:
+			if entry.get("hash"):
+				clash_hashes.add(entry["hash"])
+
+	low_tags = {
+		entry.get("tag")
+		for entry in anomalies.get("low_count_tags", [])
+		if entry.get("tag")
+	}
+
+	clean_ops: list[dict] = []
+	for op in ops_with_new_tags:
+		file_hash = op.get("hash")
+		if not file_hash or file_hash in outlier_hashes or file_hash in clash_hashes:
+			continue
+		filtered_added = [t for t in op.get("added_tags", []) if t not in low_tags]
+		if not filtered_added:
+			continue
+		cleaned_op = dict(op)
+		cleaned_op["added_tags"] = filtered_added
+		cleaned_op["rendered_tags"] = filtered_added
+		clean_ops.append(cleaned_op)
+
+	return clean_ops
+
+
+def prompt_explicit_apply(
+	num_clean_files: int,
+	num_all_files: int,
+	*,
+	dry_run_only: bool,
+) -> str:
+	"""
+	Returns:
+	  - "clean" if user types "yes, run"
+	  - "all" if user types "Yes, run all weirdos" (case-insensitive)
+	  - "none" otherwise
+	"""
 	if dry_run_only:
 		print(
-			f"Dry run complete: {num_files} file(s) have new tags to add.\n"
+			f"Dry run complete: {num_all_files} file(s) have new tags to add "
+			f"({num_clean_files} non-anomalous).\n"
 			f"Dry-run only mode is active because this API key lacks permission {PERM_EDIT_TAGS} "
 			f"(Edit File Tags). Changes will NOT be applied."
 		)
-		return False
+		return "none"
 
 	print(
-		f"Dry run complete: {num_files} file(s) have new tags to add.\n"
-		f'To apply these changes now, type exactly: yes, run\n'
-		f'(Anything else, including "y" or "yes", will NOT apply changes.)'
+		f"Dry run complete: {num_all_files} file(s) have new tags to add "
+		f"({num_clean_files} non-anomalous).\n"
+		f'To apply ONLY non-anomalous changes, type: yes, run\n'
+		f'To apply ALL proposed changes (including anomalies), type: Yes, run all weirdos\n'
+		f'(Anything else will NOT apply changes.)'
 	)
 	response = input("Confirm apply: ").strip()
-	return response == "yes, run"
+	if response == "yes, run":
+		return "clean"
+	if response.lower() == "yes, run all weirdos":
+		return "all"
+	return "none"
 
 
 def write_json_log(log_record: dict, script_dir: Path) -> Path:
@@ -1484,6 +1545,7 @@ def main() -> None:
 		anomaly_hashes=anomaly_hashes,
 		tag_service_key=tag_service_key,
 		file_service_key=file_service_key,
+		anomalies=anomalies,
 	)
 
 	if not matched_ops:
@@ -1491,15 +1553,20 @@ def main() -> None:
 		return
 
 	for op in ops_with_new_tags:
+		matched_label = ", ".join(op.get("matched_tags") or []) or op["hash"]
 		notes: list[str] = []
 		if op.get("already_explicit_count", 0) > 0:
 			notes.append(f"{op['already_explicit_count']} already explicit")
 		if op.get("implied_only_tags_added"):
 			notes.append(f"was only implied: {op['implied_only_tags_added']}")
 		suffix = f" ({'; '.join(notes)})" if notes else ""
-		print(f"[PROPOSED] {op['hash']} -> + {op['added_tags']}{suffix}")
+		print(f"[PROPOSED] [{matched_label}] -> + {op['added_tags']}{suffix}")
 
 	actually_applied = False
+	clean_ops = filter_non_anomalous_ops(ops_with_new_tags, anomalies)
+	apply_mode = "none"
+	ops_to_apply: list[dict] = []
+
 	if not ops_with_new_tags:
 		print("All rendered tags already exist on matched files; nothing new to add.")
 	elif dry_run_only:
@@ -1508,18 +1575,30 @@ def main() -> None:
 				f"Ignoring --apply: key '{api_status['key_name']}' lacks permission "
 				f"{PERM_EDIT_TAGS} (Edit File Tags), so only dry-run mode is allowed."
 			)
-		prompt_explicit_apply(len(ops_with_new_tags), dry_run_only=True)
+		prompt_explicit_apply(len(clean_ops), len(ops_with_new_tags), dry_run_only=True)
 	elif args.apply:
-		actually_applied = True
+		apply_mode = "all"
+		ops_to_apply = ops_with_new_tags
 	else:
-		actually_applied = prompt_explicit_apply(len(ops_with_new_tags), dry_run_only=False)
+		apply_mode = prompt_explicit_apply(
+			len(clean_ops),
+			len(ops_with_new_tags),
+			dry_run_only=False,
+		)
+		if apply_mode == "clean":
+			ops_to_apply = clean_ops
+		elif apply_mode == "all":
+			ops_to_apply = ops_with_new_tags
+
+	actually_applied = bool(ops_to_apply) and apply_mode in ("clean", "all")
+	applied_tag_count = sum(len(op["added_tags"]) for op in ops_to_apply)
 
 	if actually_applied:
-		for op in ops_with_new_tags:
+		for op in ops_to_apply:
 			client.apply_tag_action([op["hash"]], target_service, op["added_tags"], ACTION_ADD)
 		print(
-			f"Applied {total_added_tags} new tag(s) across {len(ops_with_new_tags)} file(s) "
-			f"on '{target_service}'."
+			f"Applied {applied_tag_count} new tag(s) across {len(ops_to_apply)} file(s) "
+			f"on '{target_service}' (mode: {apply_mode})."
 		)
 	elif ops_with_new_tags:
 		print("Changes NOT applied. Exiting cleanly without modifying Hydrus.")
@@ -1528,6 +1607,7 @@ def main() -> None:
 		"action": "add_tags",
 		"timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
 		"dry_run": not actually_applied,
+		"apply_mode": apply_mode,
 		"dry_run_only_missing_permission": dry_run_only,
 		"api_url": api_url,
 		"key_name": api_status["key_name"],
@@ -1541,10 +1621,11 @@ def main() -> None:
 		"sibling_substitutions": sibling_substitutions,
 		"total_files_matched": len(matched_ops),
 		"total_files_with_new_tags": len(ops_with_new_tags),
+		"total_clean_files_with_new_tags": len(clean_ops),
 		"total_rendered_tags": total_rendered_tags,
-		"total_added_tags": total_added_tags,
+		"total_added_tags": applied_tag_count if actually_applied else total_added_tags,
 		"anomalies": anomalies,
-		"operations": ops_with_new_tags,
+		"operations": ops_to_apply if actually_applied else ops_with_new_tags,
 	}
 	log_path = write_json_log(log_record, script_dir)
 	print(f"Saved JSON log: {log_path}")
