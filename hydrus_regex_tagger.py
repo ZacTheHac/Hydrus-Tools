@@ -42,8 +42,9 @@ LOW_DB_COUNT_THRESHOLD = 10
 ACTION_ADD = 0
 ACTION_DELETE = 1
 
-# Hydrus basic permission IDs: 2 = Edit File Tags
+# Hydrus basic permission IDs: 2 = Edit File Tags, 4 = Manage Pages (neccesary to open a page on the client)
 PERM_EDIT_TAGS = 2
+PERM_MANAGE_PAGES = 4
 
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 REGEX_SEARCH_RE = re.compile(
@@ -73,6 +74,7 @@ class HydrusClient:
 		)
 		self._tag_count_cache: dict[str, int] = {}
 		self._sibling_cache: dict[str, str | None] = {}
+		self._ancestor_cache: dict[str, set[str]] = {}
 
 	def _get(self, path: str, params: dict[str, str] | None = None) -> dict:
 		url = f"{self.base_url}{path}"
@@ -112,6 +114,7 @@ class HydrusClient:
 		permits_everything = bool(key_info.get("permits_everything", False))
 		basic_perms = set(key_info.get("basic_permissions", []))
 		can_edit_tags = permits_everything or (PERM_EDIT_TAGS in basic_perms)
+		can_manage_pages = permits_everything or (PERM_MANAGE_PAGES in basic_perms)
 
 		return {
 			"api_version": ver_data.get("version"),
@@ -120,6 +123,7 @@ class HydrusClient:
 			"basic_permissions": sorted(basic_perms),
 			"can_edit_tags": can_edit_tags,
 			"human_description": key_info.get("human_description", ""),
+			"can_manage_pages": can_manage_pages,
 		}
 
 	def verify_tag_service(self, service_name: str) -> dict:
@@ -208,6 +212,39 @@ class HydrusClient:
 			current = nxt
 		return current
 
+	def get_tag_ancestors(self, tag: str) -> set[str]:
+		"""
+		Queries /add_tags/get_siblings_and_parents for `tag` (cached per tag) and
+		returns all ancestor (parent) tags across tag services.
+		"""
+		if tag in self._ancestor_cache:
+			return set(self._ancestor_cache[tag])
+
+		data = self._get(
+			"/add_tags/get_siblings_and_parents",
+			params={"tags": json.dumps([tag])},
+		)
+
+		ancestors_found: set[str] = set()
+		if isinstance(data, dict):
+			tags_map = data.get("tags")
+			entry = None
+			if isinstance(tags_map, dict):
+				entry = tags_map.get(tag) or tags_map.get(json.dumps([tag]))
+
+			if isinstance(entry, dict):
+				for service_info in entry.values():
+					if not isinstance(service_info, dict):
+						continue
+					ancestors = service_info.get("ancestors")
+					if isinstance(ancestors, list):
+						for anc in ancestors:
+							if isinstance(anc, str) and anc.strip():
+								ancestors_found.add(anc.strip())
+
+		self._ancestor_cache[tag] = ancestors_found
+		return set(ancestors_found)
+
 	def fetch_metadata(
 		self,
 		*,
@@ -248,6 +285,74 @@ class HydrusClient:
 		}
 		self._post("/add_tags/add_tags", payload)
 
+	def get_default_local_file_service_key(self) -> str | None:
+		"""
+		Returns the first local file domain `service_key` from /get_services if present.
+		"""
+		services_data = self._get("/get_services")
+		services = services_data.get("services", {})
+		if not isinstance(services, dict):
+			return None
+		for service_key, info in services.items():
+			if not isinstance(info, dict):
+				continue
+			# Local file domains typically have type 2 ("local file domain")
+			if info.get("type") == 2 and isinstance(service_key, str) and service_key.strip():
+				return service_key.strip()
+		return None
+
+	def create_new_page(
+		self,
+		*,
+		page_type: int = 6,
+		page_name: str | None = None,
+		tags: list[str] | None = None,
+		hashes: list[str] | None = None,
+		file_service_key: str | None = None,
+		tag_service_key: str | None = None,
+		focus_page: bool = True,
+	) -> str | None:
+		"""
+		Creates a new page in the Hydrus GUI via POST /manage_pages/new_page
+		and returns its `page_key` if present in the response.
+		"""
+		payload: dict = {
+			"page_type": page_type,
+			"focus_page": focus_page,
+		}
+		if page_name:
+			payload["page_name"] = page_name
+		if tags is not None:
+			payload["tags"] = tags
+		if hashes is not None:
+			payload["hashes"] = hashes
+		if file_service_key:
+			payload["file_service_key"] = file_service_key
+		if tag_service_key:
+			payload["tag_service_key"] = tag_service_key
+
+		data = self._post("/manage_pages/new_page", payload)
+		if isinstance(data, dict):
+			page_key = data.get("page_key")
+			if isinstance(page_key, str) and page_key.strip():
+				return page_key.strip()
+		return None
+
+	def add_hashes_to_page(self, page_key: str, hashes: list[str]) -> None:
+		"""
+		Adds file hashes to an existing GUI page via POST /manage_pages/add_files.
+		"""
+		if not page_key or not hashes:
+			return
+		for idx in range(0, len(hashes), 250):
+			chunk = hashes[idx : idx + 250]
+			self._post(
+				"/manage_pages/add_files",
+				{
+					"page_key": page_key,
+					"hashes": chunk,
+				},
+			)
 
 def prompt_if_missing(value: str | None, prompt_text: str, *, required: bool = True) -> str:
 	if value is not None and value.strip() != "":
@@ -702,23 +807,82 @@ def extract_all_tags(file_meta: dict) -> set[str]:
 	return tags
 
 
+def find_implied_ancestors(
+	client: HydrusClient,
+	file_tags: Iterable[str],
+	*,
+	can_edit_tags: bool,
+) -> set[str]:
+	"""
+	Finds ancestor (parent) tags implied by tags currently on the file via
+	cached per-tag lookups when tag-editing permission is available.
+	"""
+	implied: set[str] = set()
+	if not can_edit_tags:
+		return implied
+
+	for tag in sorted(set(file_tags)):
+		implied.update(client.get_tag_ancestors(tag))
+
+	return implied
+
+
+def _collect_tags_from_bucket(bucket: object) -> set[str]:
+	found: set[str] = set()
+	if isinstance(bucket, dict):
+		for status_key, tag_list in bucket.items():
+			if str(status_key) == "2":
+				continue
+			if isinstance(tag_list, (list, set, tuple)):
+				for t in tag_list:
+					if isinstance(t, str) and t.strip():
+						found.add(t.strip())
+	elif isinstance(bucket, (list, set, tuple)):
+		for t in bucket:
+			if isinstance(t, str) and t.strip():
+				found.add(t.strip())
+	return found
+
+
+def extract_explicit_and_all_tags(file_meta: dict) -> tuple[set[str], set[str]]:
+	"""
+	Returns (explicit_tags, all_reported_tags) from file metadata.
+	`explicit_tags` = tags in `storage_tags` (actually stored on the file).
+	`all_reported_tags` = `storage_tags` + `display_tags` (includes implied/display tags).
+	"""
+	explicit_tags: set[str] = set()
+	all_tags: set[str] = set()
+
+	tags_obj = file_meta.get("tags", {})
+	if not isinstance(tags_obj, dict):
+		return explicit_tags, all_tags
+
+	for service_data in tags_obj.values():
+		if not isinstance(service_data, dict):
+			continue
+		stored = _collect_tags_from_bucket(service_data.get("storage_tags"))
+		displayed = _collect_tags_from_bucket(service_data.get("display_tags"))
+		explicit_tags.update(stored)
+		all_tags.update(stored)
+		all_tags.update(displayed)
+
+	return explicit_tags, all_tags
+
+
 def derive_tags_for_file(
-	existing_tags: Iterable[str],
+	explicit_tags: Iterable[str],
 	compiled_pattern: re.Pattern[str],
 	templates: list[str],
-) -> tuple[list[str], list[str], list[str]]:
+) -> tuple[list[str], list[str]]:
 	"""
-	Returns (matched_source_tags, rendered_tags, added_tags).
-	`rendered_tags` contains all tags produced by expanding templates against matches.
-	`added_tags` contains only rendered tags not already present on the file.
+	Matches `compiled_pattern` against explicit tags on the file and renders templates.
+	Returns (matched_source_tags, rendered_tags).
 	"""
-	existing_set = set(existing_tags)
 	matched_sources: list[str] = []
 	rendered_all: list[str] = []
-	added: list[str] = []
 	seen_rendered: set[str] = set()
 
-	for tag in sorted(existing_set):
+	for tag in sorted(set(explicit_tags)):
 		match = compiled_pattern.match(tag)
 		if not match:
 			continue
@@ -733,23 +897,70 @@ def derive_tags_for_file(
 			if rendered and rendered not in seen_rendered:
 				seen_rendered.add(rendered)
 				rendered_all.append(rendered)
-				if rendered not in existing_set:
-					added.append(rendered)
 
-	return matched_sources, rendered_all, added
+	return matched_sources, rendered_all
+
+
+def resolve_proposed_tags_for_file(
+	client: HydrusClient,
+	file_hash: str,
+	rendered_tags: list[str],
+	explicit_tags: set[str],
+	all_reported_tags: set[str],
+	*,
+	can_edit_tags: bool,
+) -> tuple[list[str], list[str], list[dict]]:
+	"""
+	Resolves siblings ONLY on the rendered tags we plan to apply, then keeps any
+	tag not already explicitly in `storage_tags` (even if only implied via display_tags
+	or sibling/parent relationships).
+	Returns (final_tags, implied_only_added, substitutions).
+	"""
+	final_tags: list[str] = []
+	implied_only_added: list[str] = []
+	substitutions: list[dict] = []
+	seen_final: set[str] = set()
+
+	for raw_tag in rendered_tags:
+		ideal_tag = (
+			client.resolve_sibling_chain(raw_tag) if can_edit_tags else raw_tag
+		)
+		if ideal_tag != raw_tag:
+			substitutions.append(
+				{
+					"hash": file_hash,
+					"original_tag": raw_tag,
+					"sibling_tag": ideal_tag,
+				}
+			)
+
+		if ideal_tag in seen_final:
+			continue
+		seen_final.add(ideal_tag)
+
+		# Only skip if already explicitly stored on the file
+		if ideal_tag in explicit_tags:
+			continue
+
+		final_tags.append(ideal_tag)
+		if ideal_tag in all_reported_tags or raw_tag in all_reported_tags:
+			implied_only_added.append(ideal_tag)
+
+	return final_tags, implied_only_added, substitutions
 
 
 def apply_siblings_to_ops(
 	client: HydrusClient,
 	matched_ops: list[dict],
-	all_file_existing_tags: dict[str, set[str]],
+	file_explicit_tags: dict[str, set[str]],
+	file_implied_tags: dict[str, set[str]],
 	*,
 	can_edit_tags: bool,
 ) -> tuple[list[dict], list[dict]]:
 	"""
-	For each proposed tag on each file, checks if Hydrus defines a sibling replacement.
-	Skips sibling queries when `can_edit_tags` is False (e.g., forced dry-run key).
-	Returns (updated_ops, sibling_substitutions_log).
+	Resolves proposed tags to their ideal sibling tag if one exists, and only skips
+	adding a tag if it is already EXPLICITLY on the file (allowing tags that were
+	only implied via a parent or sibling to be added explicitly).
 	"""
 	if not can_edit_tags:
 		print(
@@ -768,9 +979,12 @@ def apply_siblings_to_ops(
 
 	for op in matched_ops:
 		file_hash = op["hash"]
-		existing_set = all_file_existing_tags.get(file_hash, set())
+		explicit_set = file_explicit_tags.get(file_hash, set())
+		implied_set = file_implied_tags.get(file_hash, set()) - explicit_set
+
 		resolved_rendered: list[str] = []
 		resolved_added: list[str] = []
+		implied_added: list[str] = []
 		seen_rendered: set[str] = set()
 		seen_added: set[str] = set()
 
@@ -782,23 +996,122 @@ def apply_siblings_to_ops(
 						"hash": file_hash,
 						"original_tag": raw_tag,
 						"sibling_tag": ideal_tag,
+						"was_only_implied": ideal_tag in implied_set,
 					}
 				)
 			if ideal_tag not in seen_rendered:
 				seen_rendered.add(ideal_tag)
 				resolved_rendered.append(ideal_tag)
-			if ideal_tag not in existing_set and ideal_tag not in seen_added:
+			if ideal_tag not in explicit_set and ideal_tag not in seen_added:
 				seen_added.add(ideal_tag)
 				resolved_added.append(ideal_tag)
+				if ideal_tag in implied_set or raw_tag in implied_set:
+					implied_added.append(ideal_tag)
 
 		updated_op = dict(op)
 		updated_op["raw_rendered_tags"] = op["rendered_tags"]
 		updated_op["rendered_tags"] = resolved_rendered
 		updated_op["added_tags"] = resolved_added
-		updated_op["already_present_count"] = len(resolved_rendered) - len(resolved_added)
+		updated_op["implied_only_tags_added"] = implied_added
+		updated_op["already_explicit_count"] = len(resolved_rendered) - len(resolved_added)
 		updated_ops.append(updated_op)
 
 	return updated_ops, substitutions
+
+
+def collect_anomaly_hashes(anomalies: dict, matched_ops: list[dict]) -> list[str]:
+	"""
+	Collects unique file hashes associated with any detected anomalies:
+	unmatched files, output-shape outliers, or files with low-DB-count tags.
+	"""
+	seen: set[str] = set()
+	ordered: list[str] = []
+
+	def _add(h: str | None) -> None:
+		if h and h not in seen:
+			seen.add(h)
+			ordered.append(h)
+
+	for h in anomalies.get("unmatched_hashes", []):
+		_add(h)
+
+	for item in anomalies.get("outlier_ops", []):
+		_add(item.get("hash"))
+
+	low_tags = {
+		entry.get("tag")
+		for entry in anomalies.get("low_count_tags", [])
+		if entry.get("tag")
+	}
+	if low_tags:
+		for op in matched_ops:
+			if any(t in low_tags for t in op.get("added_tags", [])):
+				_add(op.get("hash"))
+
+	return ordered
+
+
+def offer_client_pages(
+	client: HydrusClient,
+	*,
+	can_manage_pages: bool,
+	source_mode: str,
+	predicates: list[str] | None,
+	ops_with_new_tags: list[dict],
+	anomaly_hashes: list[str],
+	tag_service_key: str,
+	file_service_key: str | None = None,
+) -> None:
+	if not can_manage_pages:
+		return
+
+	if ops_with_new_tags:
+		ans = input("Open a page in Hydrus for files getting new tags? [y/N]: ").strip().lower()
+		if ans in ("y", "yes"):
+			target_hashes = [op["hash"] for op in ops_with_new_tags if op.get("hash")]
+			if source_mode == "search_standard" and predicates:
+				client.create_new_page(
+					page_type=6,
+					page_name="regex tagger: new tags",
+					tags=predicates,
+					file_service_key=file_service_key,
+					tag_service_key=tag_service_key,
+					focus_page=True,
+				)
+				print(f"Opened search page in Hydrus for {predicates}.")
+			else:
+				page_key = client.create_new_page(
+					page_type=6,
+					page_name="regex tagger: matched files",
+					hashes=target_hashes,
+					file_service_key=file_service_key,
+					tag_service_key=tag_service_key,
+					focus_page=True,
+				)
+				if page_key:
+					client.add_hashes_to_page(page_key, target_hashes)
+				print(f"Opened page in Hydrus with {len(target_hashes)} matched file hash(es).")
+
+	if anomaly_hashes:
+		ans = (
+			input(
+				f"Open a page in Hydrus for {len(anomaly_hashes)} anomalous file hash(es)? [y/N]: "
+			)
+			.strip()
+			.lower()
+		)
+		if ans in ("y", "yes"):
+			page_key = client.create_new_page(
+				page_type=6,
+				page_name="regex tagger: anomalies",
+				hashes=anomaly_hashes,
+				file_service_key=file_service_key,
+				tag_service_key=tag_service_key,
+				focus_page=True,
+			)
+			if page_key:
+				client.add_hashes_to_page(page_key, anomaly_hashes)
+			print(f"Opened page in Hydrus with {len(anomaly_hashes)} anomaly hash(es).")
 
 
 def tag_shape_signature(tags: list[str]) -> tuple[str, ...]:
@@ -1107,38 +1420,45 @@ def main() -> None:
 	record_unmatched_as_anomaly = source_mode != "search_regex_preliminary"
 	unmatched_hashes: list[str] = []
 	matched_ops: list[dict] = []
-	all_file_existing_tags: dict[str, set[str]] = {}
+	sibling_substitutions: list[dict] = []
 
 	for meta in metadata_list:
 		file_hash = meta.get("hash")
 		if not file_hash:
 			continue
-		existing = extract_all_tags(meta)
-		matched_sources, rendered_tags, added_tags = derive_tags_for_file(
-			existing, compiled_pattern, templates
+		explicit_set, all_reported_set = extract_explicit_and_all_tags(meta)
+		matched_sources, rendered_tags = derive_tags_for_file(
+			explicit_set,
+			compiled_pattern,
+			templates,
 		)
 		if not matched_sources:
 			if record_unmatched_as_anomaly:
 				unmatched_hashes.append(file_hash)
 			continue
 
-		all_file_existing_tags[file_hash] = existing
+		added_tags, implied_only_added, file_subs = resolve_proposed_tags_for_file(
+			client,
+			file_hash,
+			rendered_tags,
+			explicit_set,
+			all_reported_set,
+			can_edit_tags=api_status["can_edit_tags"],
+		)
+		sibling_substitutions.extend(file_subs)
+
 		matched_ops.append(
 			{
 				"hash": file_hash,
 				"matched_tags": matched_sources,
-				"rendered_tags": rendered_tags,
+				"raw_rendered_tags": rendered_tags,
+				"rendered_tags": added_tags,
 				"added_tags": added_tags,
-				"already_present_count": len(rendered_tags) - len(added_tags),
+				"implied_only_tags_added": implied_only_added,
+				"already_explicit_count": len(rendered_tags) - len(added_tags),
 			}
 		)
 
-	matched_ops, sibling_substitutions = apply_siblings_to_ops(
-		client,
-		matched_ops,
-		all_file_existing_tags,
-		can_edit_tags=api_status["can_edit_tags"],
-	)
 	if sibling_substitutions:
 		print(f"Resolved {len(sibling_substitutions)} tag(s) to their sibling replacements.")
 
@@ -1158,18 +1478,33 @@ def main() -> None:
 		low_count_threshold=LOW_DB_COUNT_THRESHOLD,
 	)
 	display_anomalies(anomalies)
+	tag_service_info = client.verify_tag_service(target_service)
+	tag_service_key = tag_service_info["service_key"]
+	file_service_key = client.get_default_local_file_service_key()
+	anomaly_hashes = collect_anomaly_hashes(anomalies, matched_ops)
+	offer_client_pages(
+		client,
+		can_manage_pages=api_status["can_manage_pages"],
+		source_mode=source_mode,
+		predicates=predicates,
+		ops_with_new_tags=ops_with_new_tags,
+		anomaly_hashes=anomaly_hashes,
+		tag_service_key=tag_service_key,
+		file_service_key=file_service_key,
+	)
 
 	if not matched_ops:
 		print("No files matched --tag-pattern.")
 		return
 
 	for op in ops_with_new_tags:
-		skipped_note = (
-			f" ({op['already_present_count']} already present)"
-			if op["already_present_count"] > 0
-			else ""
-		)
-		print(f"[PROPOSED] {op['hash']} -> + {op['added_tags']}{skipped_note}")
+		notes: list[str] = []
+		if op.get("already_explicit_count", 0) > 0:
+			notes.append(f"{op['already_explicit_count']} already explicit")
+		if op.get("implied_only_tags_added"):
+			notes.append(f"was only implied: {op['implied_only_tags_added']}")
+		suffix = f" ({'; '.join(notes)})" if notes else ""
+		print(f"[PROPOSED] {op['hash']} -> + {op['added_tags']}{suffix}")
 
 	actually_applied = False
 	if not ops_with_new_tags:
