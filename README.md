@@ -1,10 +1,6 @@
-# Hydrus-Tools
-A collection of tools I have written to perform complex actions in Hydrus via the API
-
-
 # Hydrus URL Migrator - Hydrus_migrate_urls.py
-
-A Python CLI utility for searching, migrating, replacing, or deleting known URLs on files in **Hydrus Network** via the Hydrus Client API. It supports both standard host-domain matching (including subdomains) and regular expressions, features dry runs with anomaly/outlier detection, and writes detailed JSON logs for auditing and rollbacks.
+<details>
+<summary>A Python CLI utility for searching, migrating, replacing, or deleting known URLs on files in **Hydrus Network** via the Hydrus Client API. It supports both standard host-domain matching (including subdomains) and regular expressions, features dry runs with anomaly/outlier detection, and writes detailed JSON logs for auditing and rollbacks.</summary>
 
 ## Requirements & Setup
 
@@ -138,3 +134,157 @@ python Hydrus_migrate_urls.py \
 * **Anomaly / outlier check**: After processing, the script computes the average URLs added/removed per modified file and flags files whose counts differ from the half-up rounded average—helpful for catching overly broad regexes or unexpected multi-URL matches before going live.
 * **Backups**: Always back up your Hydrus database before running live migrations or rollbacks on large libraries.
 * **Expected API URL**: The script always assumes that the Hydrus API can be reached at `http://127.0.0.1:45869`. If it is running remotely, on a different port, or otherwise inaccessible via that url, you must pass `--api-url` via the command line, as it is not queried automatically.
+</details>
+
+&nbsp;
+&nbsp;
+&nbsp;
+&nbsp;
+---
+---
+&nbsp;
+&nbsp;
+&nbsp;
+&nbsp;
+
+# Hydrus Regex Tagger - hydrus_regex_tagger.py
+
+<details>
+<summary>A CLI utility for **Hydrus Network** that derives structured tags from existing tags using regex capture groups or wildcard matching, resolves sibling replacements, detects anomalies (shape outliers, low-occurrence tags, and namespace clashes), supports interactive tag editing with anomaly re-checks, opens search pages in the Hydrus GUI, and writes JSON audit logs with rollback support.</summary>
+
+---
+
+## Getting Started
+
+### Prerequisites
+
+* **Python 3.10+**
+* **`requests`** (`pip install requests`)
+* **Hydrus Client API Key**: Generate an access key in Hydrus under **services → review → local → client api**.
+* **Permission `2` (Edit File Tags)** is required to apply tags or run rollbacks (otherwise the script runs in dry-run-only mode).
+* **Permission `4` (Manage Pages)** is required to open GUI search pages.
+
+## Command-Line Flags
+
+| Flag | Input Type | Default | Group / Stand-In | Description |
+| --- | --- | --- | --- | --- |
+| `--access-key` | `string` (64-hex token) | Prompted | Auth | 64-character Hydrus Client API access key (needs edit-tags for writes/rollbacks; manage-pages for GUI tabs). |
+| `--search-tag` | `string` (tag / wildcard / regex) | Prompted | **Source A** (mutually exclusive with `--hashes`) | Hydrus search query to retrieve files (supports wildcards and regex-style queries). |
+| `--hashes` | `file path` (to a newline-delimited SHA256 list) | `hashes.txt` | **Source B** (mutually exclusive with `--search-tag`) | Path to a text file containing newline-separated SHA256 hashes (`#` comments and blank lines ignored). |
+| `--tag-pattern` | `regex` | Prompted / derived | **Matcher** (pairs with `--tag-template`) | Regex to match against explicit tags on files to capture groups for substitution into `--tag-template`. |
+| `--tag-template` | `string` (regex substituition template) | Prompted | **Substituition** (pairs with `--tag-pattern`) | Substitution pattern (e.g., `comic:\g<comic>` or `page:\g<2>`) rendered from matched tag groups. |
+| `--target-tag-service` | `string` (service name) | `my tags` | Target | Name of the local Hydrus tag service where tags are added or rolled back. |
+| `--api-url` | `url` | `http://127.0.0.1:45869` | Connection | Base URL for the Hydrus Client API. |
+| `--apply` | `boolean` flag | `false` | Execution mode | Skips the interactive dry-run confirmation and applies all proposed tags immediately (still blocked without permission `2`). |
+| `--rollback` | `file path` (JSON log) | None | **Undo** | Path to a previous run's JSON audit log to revert tags added during that run. |
+
+*If omitted, the script interactively prompts for the missing steps (and supports pasting SHA256 hashes inline until a blank line).
+
+---
+
+
+## Ready-to-Use Examples
+
+### 1. Named Regex Capture Groups (Comic & Page)
+
+Extracts `comic` and `page` from `title` tags and normalizes leading zeros on page numbers:
+
+```bash
+python hydrus_regex_tagger.py \
+  --search-tag "title:*page*" \
+  --tag-pattern 'title:(?P<comic>.+) ?: ?page ?0*(?P<page>\d+).*' \
+  --tag-template 'comic:\g<comic>' \
+  --tag-template 'page:\g<page>' \
+  --access-key "YOUR_64_CHAR_KEY" \
+  --target-tag-service "my tags"
+
+```
+
+### 2. Simple Wildcard Source Query + Group Templates
+
+Uses a wildcard search query and positional template groups (`\g<0>`, `\g<1>`, `\g<2>`) to get roughly the same effect as above, but with little regex to extract the `comic`, `creator`, and `page` tags:
+
+```bash
+python hydrus_regex_tagger.py \
+  --search-tag "title:*by*page*" \
+  --tag-template 'comic:\g<0>' \
+  --tag-template 'creator:\g<1>' \
+  --tag-template 'page:\g<2>' \
+  --access-key "YOUR_64_CHAR_KEY"
+
+```
+
+### 3. Hash-File Dry Run (Default Interactive Flow)
+
+```bash
+python hydrus_regex_tagger.py \
+  --hashes hashes.txt \
+  --target-tag-service "my tags" \
+  --access-key "YOUR_64_CHAR_KEY"
+
+```
+
+### 4. Non-Interactive Apply (`--apply`) - Only way to skip the dry run verification before applying. Only use if you're ABSOLUTELY certain.
+
+```bash
+python hydrus_regex_tagger.py \
+  --hashes hashes.txt \
+  --tag-pattern 'title:(?P<comic>.+) ?: ?page ?0*(?P<page>\d+).*' \
+  --tag-template 'comic:\g<comic>' \
+  --tag-template 'page:\g<page>' \
+  --apply \
+  --access-key "YOUR_64_CHAR_KEY"
+
+```
+
+---
+
+## Workflow, Anomaly Checks & Apply Prompts
+
+1. **Preliminary search & metadata fetch:** Regex-style queries are converted to a conservative Hydrus wildcard predicate first, then filtered with `--tag-pattern` in Python.
+2. **Sibling resolution & deduplication:** When the key has permission `2`, proposed tags are resolved through sibling chains (`ideal_tag`). Tags already present as explicit tags are skipped; files that matched and already have all rendered tags explicitly are noted and offered as a separate GUI page so you can clean up source tags even when `0` new tags need to be added.
+3. **Anomaly detection:**
+	* **Unmatched files** (for non-preliminary-regex source modes).
+	* **Output Tags outliers** (rendered namespace signatures differing from the common outputs).
+	* **Low DB occurrence tags** (fewer than `10` files in Hydrus).
+	* **Namespace clashes** (proposed `namespage:value` differs from existing tags in `namespace:` on that file, grouped strictly by namespace).
+
+
+4. **GUI page integration:** Prompts separately for new-tag files, already-explicit files, and individual anomaly buckets (`ALL`, unmatched, shape, low DB count, and each `ns_clash:<ns>`), creating `page_type=6` pages via `system:hash is in ...` predicates so refreshed pages remain queryable.
+5. **Apply choices (dry-run end):**
+* `yes, run` — applies only non-anomalous operations (`clean`).
+* `Yes, run all weirdos` — applies all proposed operations, including anomalously-flagged files (`all`).
+* `edit tags` — lets you pick recurring anomalous proposed tags (or via look-up on proposed tags), apply replacements, re-run anomaly detection, and re-offer Hydrus pages before deciding.
+* Anything else — exits without modifying Hydrus.
+
+
+
+---
+
+## Rollbacks & Audit Logs
+
+Every run writes a JSON record to `hydrus_tag_logs/hydrus_tag_run_<UTC_TIMESTAMP>.json` (relative to the script directory).
+
+To revert tags added by a non-dry-run log:
+
+```bash
+python hydrus_regex_tagger.py \
+  --rollback hydrus_tag_logs/hydrus_tag_run_20261218T000000Z.json \
+  --target-tag-service "my tags" \
+  --access-key "YOUR_64_CHAR_KEY"
+
+```
+
+* Rollbacks send `ACTION_DELETE` (`1`) for each operation's `added_tags` on the recorded `target_tag_service` and write a new `rollback` JSON log.
+* Logs with `"dry_run": true` are skipped because no tags were written.
+
+---
+
+## Important Details & Edge Cases
+
+* **Duplicate replacements drop files from active ops:** If replacing a tag produces one already present on the file, deduplication can leave a file with `0` remaining new tags—reducing the active count even if only a few occurrences were rewritten.
+* **Empty `clean` runs:** If `yes, run` results in `0` non-anomalous files (for example, everything still has a namespace clash), nothing is applied; use `Yes, run all weirdos` if you intentionally want to push those through.
+* **Outer quotes & casing:** Accidental surrounding single/double quotes are stripped on inputs, and SHA256 hashes are lowercased.
+* **Permission enforcement:** Missing permission `2` forces dry-run-only mode and ignores `--apply`; missing permission `4` skips GUI page prompts.
+* **Template syntax:** Use Python `re` group expansion syntax (`\g<name>` or `\g<0>`). Invalid regexes or bad group references fail fast before writes.
+</details>
