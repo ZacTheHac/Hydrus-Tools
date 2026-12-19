@@ -1,5 +1,6 @@
 import argparse
 import datetime as dt
+import difflib
 import json
 import re
 import sys
@@ -37,6 +38,7 @@ DEFAULT_TARGET_TAG_SERVICE = "my tags"
 DEFAULT_HASHES_FILE = "hashes.txt"
 LOG_DIR = Path("hydrus_tag_logs")
 LOW_DB_COUNT_THRESHOLD = 10
+COMMON_ANOMALY_TAG_MIN_FILES = 3
 
 # Hydrus /add_tags/add_tags action enum: 0 = add, 1 = delete/remove
 ACTION_ADD = 0
@@ -1143,6 +1145,340 @@ def collect_anomaly_hashes(anomalies: dict, matched_ops: list[dict]) -> list[str
 	return ordered
 
 
+def _normalize_tag_for_similarity(tag: str) -> str:
+	body = tag.split(":", 1)[1] if ":" in tag else tag
+	return re.sub(r"[^a-z0-9]+", " ", body.lower()).strip()
+
+
+def find_matching_proposed_tags(
+	query: str,
+	ops_with_new_tags: list[dict],
+	*,
+	cutoff: float = 0.6,
+) -> list[tuple[str, int, str]]:
+	"""
+	Returns `(tag, file_count, match_kind)` for proposed tags that match `query`
+	exactly (case-insensitive) or are close by normalized similarity/substring.
+	"""
+	cleaned_q = strip_accidental_outer_quotes(query).strip()
+	if not cleaned_q:
+		return []
+
+	counts: Counter[str] = Counter()
+	for op in ops_with_new_tags:
+		for t in set(op.get("added_tags", [])):
+			if isinstance(t, str) and t.strip():
+				counts[t.strip()] += 1
+
+	q_lower = cleaned_q.lower()
+	exact = [(t, c, "exact") for t, c in counts.items() if t.lower() == q_lower]
+	if exact:
+		return sorted(exact, key=lambda item: (-item[1], item[0]))
+
+	q_norm = _normalize_tag_for_similarity(cleaned_q)
+	scored: list[tuple[float, str, int, str]] = []
+	for tag, count in counts.items():
+		t_lower = tag.lower()
+		if q_lower in t_lower or t_lower in q_lower:
+			scored.append((0.9, tag, count, "substring"))
+			continue
+		t_norm = _normalize_tag_for_similarity(tag)
+		if not q_norm or not t_norm:
+			continue
+		if q_norm in t_norm or t_norm in q_norm:
+			scored.append((0.8, tag, count, "similar"))
+			continue
+		ratio = difflib.SequenceMatcher(None, q_norm, t_norm).ratio()
+		if ratio >= cutoff:
+			scored.append((ratio, tag, count, "similar"))
+
+	scored.sort(key=lambda item: (-item[0], -item[2], item[1]))
+	return [(tag, count, kind) for _, tag, count, kind in scored[:8]]
+
+
+def suggest_similar_clashing_tag(proposed_tag: str, clash_candidates: Counter[str]) -> str | None:
+	"""
+	Returns the most common clashing tag in the same namespace if it looks like a
+	clean version / sub-portion / close edit of `proposed_tag`.
+	"""
+	prop_norm = _normalize_tag_for_similarity(proposed_tag)
+	if not prop_norm:
+		return None
+
+	best_tag: str | None = None
+	best_score = 0.0
+
+	for candidate, _ in clash_candidates.most_common():
+		if candidate == proposed_tag:
+			continue
+		cand_norm = _normalize_tag_for_similarity(candidate)
+		if not cand_norm:
+			continue
+		is_subportion = (cand_norm in prop_norm) or (prop_norm in cand_norm)
+		ratio = difflib.SequenceMatcher(None, prop_norm, cand_norm).ratio()
+		score = max(ratio, 0.75 if is_subportion else 0.0)
+		if (is_subportion or ratio >= 0.65) and score > best_score:
+			best_score = score
+			best_tag = candidate
+
+	return best_tag
+
+
+def find_common_anomalous_tags(
+	ops_with_new_tags: list[dict],
+	anomalies: dict,
+	*, #the rest of the arguments are non-positional and must be called by name.
+	min_files: int = COMMON_ANOMALY_TAG_MIN_FILES,
+) -> list[dict]:
+	"""
+	Finds proposed tags that are flagged as anomalous (low DB count or namespace clash)
+	and appear across at least `min_files` proposed operations, along with suggested
+	similar clashing tags when available.
+	"""
+	tag_file_counts: Counter[str] = Counter()
+	for op in ops_with_new_tags:
+		for t in set(op.get("added_tags", [])):
+			tag_file_counts[t] += 1
+
+	low_count_set = {
+		entry["tag"]
+		for entry in anomalies.get("low_count_tags", [])
+		if entry.get("tag")
+	}
+
+	clash_counts_by_proposed: dict[str, Counter[str]] = {}
+	for entries in anomalies.get("namespace_clashes_by_namespace", {}).values():
+		for entry in entries:
+			prop = entry.get("proposed_tag")
+			if not prop:
+				continue
+			c = clash_counts_by_proposed.setdefault(prop, Counter())
+			for existing in entry.get("existing_tags", []):
+				c[existing] += 1
+
+	anomalous_candidate_tags = set(low_count_set) | set(clash_counts_by_proposed.keys())
+	common_items: list[dict] = []
+
+	for tag, count in tag_file_counts.most_common():
+		if tag not in anomalous_candidate_tags or count < min_files:
+			continue
+		reasons: list[str] = []
+		if tag in low_count_set:
+			reasons.append("low DB count")
+		clash_counter = clash_counts_by_proposed.get(tag, Counter())
+		if clash_counter:
+			reasons.append(f"namespace clash ({sum(clash_counter.values())}x)")
+		suggestion = suggest_similar_clashing_tag(tag, clash_counter)
+		common_items.append(
+			{
+				"tag": tag,
+				"file_count": count,
+				"reasons": reasons,
+				"suggestion": suggestion,
+			}
+		)
+
+	return common_items
+
+
+def apply_tag_replacements_to_ops(
+	ops_with_new_tags: list[dict],
+	replacements: dict[str, str],
+	file_present_tags: dict[str, set[str]],
+) -> tuple[list[dict], int, list[dict]]:
+	"""
+	Applies user-specified tag replacements to `ops_with_new_tags`, deduplicating and
+	skipping any replacement tag already present on the file.
+	Returns (updated_ops, replaced_occurrence_count, dropped_ops).
+	"""
+	if not replacements:
+		return ops_with_new_tags, 0, []
+
+	normalized_replacements = {
+		k.strip(): v.strip()
+		for k, v in replacements.items()
+		if isinstance(k, str) and k.strip()
+	}
+
+	updated_ops: list[dict] = []
+	dropped_ops: list[dict] = []
+	replaced_count = 0
+
+	for op in ops_with_new_tags:
+		file_hash = op.get("hash", "")
+		present = file_present_tags.get(file_hash, set())
+		new_added: list[str] = []
+		seen: set[str] = set()
+
+		for t in op.get("added_tags", []):
+			key = t.strip()
+			if key in normalized_replacements:
+				replacement_tag = normalized_replacements[key]
+				replaced_count += 1
+				if not replacement_tag or replacement_tag in present:
+					continue
+				target = replacement_tag
+			else:
+				target = t
+
+			if target not in seen:
+				seen.add(target)
+				new_added.append(target)
+
+		copied = dict(op)
+		copied["added_tags"] = new_added
+		copied["rendered_tags"] = new_added
+		if new_added:
+			updated_ops.append(copied)
+		else:
+			dropped_ops.append(copied)
+
+	return updated_ops, replaced_count, dropped_ops
+
+
+def interactive_edit_common_anomalous_tags(
+	ops_with_new_tags: list[dict],
+	anomalies: dict,
+	file_present_tags: dict[str, set[str]],
+) -> tuple[list[dict], dict[str, str]]:
+	"""
+	Interactive loop letting the user pick recurring anomalous proposed tags and type
+	their replacement tag (using suggested similar clashing tags if desired).
+	"""
+	candidates = find_common_anomalous_tags(ops_with_new_tags, anomalies)
+	if not candidates:
+		print(
+			f"No anomalous proposed tags appear across {COMMON_ANOMALY_TAG_MIN_FILES}+ files to edit."
+		)
+		return ops_with_new_tags, {}
+
+	print("\n=== EDIT COMMON ANOMALOUS TAGS ===")
+	for idx, item in enumerate(candidates, start=1):
+		reason_text = ", ".join(item["reasons"])
+		sugg_text = (
+			f" | suggested clashing tag: '{item['suggestion']}'"
+			if item.get("suggestion")
+			else ""
+		)
+		print(
+			f"  [{idx}] '{item['tag']}' ({item['file_count']} files; {reason_text}){sugg_text}"
+		)
+	print("  Enter number(s) separated by commas (or 'done' / blank to finish).")
+
+	chosen_indices: list[int] = []
+	while True:
+		pick = strip_accidental_outer_quotes(input("Select tag number(s) to replace: ")).strip()
+		pick_lower = pick.lower()
+		if not pick or pick_lower in ("done", "q", "cancel"):
+			return ops_with_new_tags, {}
+		parsed_ok = True
+		chosen_indices.clear()
+		for part in pick.split(","):
+			tok = part.strip()
+			if not tok.isdigit():
+				parsed_ok = False
+				break
+			num = int(tok)
+			if num < 1 or num > len(candidates):
+				parsed_ok = False
+				break
+			if num not in chosen_indices:
+				chosen_indices.append(num)
+		if parsed_ok and chosen_indices:
+			break
+
+		matches = find_matching_proposed_tags(pick, ops_with_new_tags)
+		if not matches:
+			print(
+				f"Please enter valid numbers between 1 and {len(candidates)}, "
+				f"a tag close to a proposed tag, or 'done'."
+			)
+			continue
+
+		print("Matched proposed tag(s):")
+		for idx, (tag, count, kind) in enumerate(matches, start=1):
+			print(f"  [{idx}] '{tag}' ({count} file(s), {kind})")
+		sel = input(
+			"Pick match number(s) to replace (or Enter / 'back' to return): "
+		).strip().lower()
+		if not sel or sel in ("back", "cancel"):
+			continue
+
+		target_tags: list[str] = []
+		for part in sel.split(","):
+			tok = part.strip()
+			if tok.isdigit():
+				m_num = int(tok)
+				if 1 <= m_num <= len(matches):
+					t_val = matches[m_num - 1][0]
+					if t_val not in target_tags:
+						target_tags.append(t_val)
+		if not target_tags:
+			print("No valid match numbers selected.")
+			continue
+
+		direct_replacements: dict[str, str] = {}
+		for old_tag in target_tags:
+			entered = strip_accidental_outer_quotes(
+				input(f"Replacement for '{old_tag}' [type tag or Enter/'skip' to keep]: ")
+			)
+			if not entered or entered.lower() == "skip":
+				continue
+			direct_replacements[old_tag] = entered
+
+		if not direct_replacements:
+			print("No tag replacements entered.")
+			continue
+
+		updated_ops, replaced_count, dropped_ops = apply_tag_replacements_to_ops(
+			ops_with_new_tags,
+			direct_replacements,
+			file_present_tags,
+		)
+		print(
+			f"Updated {replaced_count} proposed tag occurrence(s) across {len(updated_ops)} file(s) "
+			f"({len(dropped_ops)} file(s) had no remaining new tags after deduplication)."
+		)
+		return updated_ops, direct_replacements
+
+	replacements: dict[str, str] = {}
+	for num in chosen_indices:
+		item = candidates[num - 1]
+		old_tag = item["tag"].strip()
+		suggestion = item.get("suggestion")
+		if suggestion:
+			prompt_msg = (
+				f"Replacement for '{old_tag}' "
+				f"[Enter for '{suggestion}', or type tag / 'skip']: "
+			)
+		else:
+			prompt_msg = f"Replacement for '{old_tag}' [type tag or Enter/'skip' to keep]: "
+
+		entered = strip_accidental_outer_quotes(input(prompt_msg))
+		if entered.lower() == "skip":
+			continue
+		if not entered:
+			if suggestion:
+				replacements[old_tag] = suggestion
+			continue
+		replacements[old_tag] = entered
+
+	if not replacements:
+		print("No tag replacements entered.")
+		return ops_with_new_tags, {}
+
+	updated_ops, replaced_count, dropped_ops = apply_tag_replacements_to_ops(
+		ops_with_new_tags,
+		replacements,
+		file_present_tags,
+	)
+	print(
+		f"Updated {replaced_count} proposed tag occurrence(s) across {len(updated_ops)} file(s) "
+		f"({len(dropped_ops)} file(s) had no remaining new tags after deduplication)."
+	)
+	return updated_ops, replacements
+
+
 def offer_client_pages(
 	client: HydrusClient,
 	*,
@@ -1151,15 +1487,17 @@ def offer_client_pages(
 	predicates: list[str] | None,
 	ops_with_new_tags: list[dict],
 	anomaly_hashes: list[str],
-	anomalies: dict | None = None,
+	already_explicit_hashes: list[str] | None = None,
 	tag_service_key: str,
 	file_service_key: str | None = None,
+	anomalies: dict | None = None,
 ) -> None:
 	if not can_manage_pages:
+		print(f"Missing permissions to open pages: \"Manage Pages\" ID {PERM_MANAGE_PAGES}, otherwise I would show you the files to be edited/anomalous files.")
 		return
 
 	if ops_with_new_tags:
-		ans = input("Open a page in Hydrus for files getting new tags? [y/N]: ").strip().lower()
+		ans = input("Open a page in Hydrus for files getting new tags? [Y/N]: ").strip().lower()
 		if ans in ("y", "yes"):
 			target_hashes = [op["hash"] for op in ops_with_new_tags if op.get("hash")]
 			if source_mode == "search_standard" and predicates:
@@ -1186,6 +1524,30 @@ def offer_client_pages(
 					f"for {len(target_hashes)} matched file(s)."
 				)
 
+	explicit_only_hashes = list(dict.fromkeys(already_explicit_hashes or []))
+	if explicit_only_hashes:
+		ans = (
+			input(
+				f"Open a page in Hydrus for {len(explicit_only_hashes)} matched file(s) "
+				f"that already have all proposed tags explicitly? [Y/N]: "
+			)
+			.strip()
+			.lower()
+		)
+		if ans in ("y", "yes"):
+			client.create_new_page(
+				page_type=6,
+				page_name="regex tagger: already explicit",
+				hashes=explicit_only_hashes,
+				file_service_key=file_service_key,
+				tag_service_key=tag_service_key,
+				focus_page=True,
+			)
+			print(
+				f"Opened search page in Hydrus for {len(explicit_only_hashes)} "
+				f"already-explicit file(s) via system:hash."
+			)
+
 	if anomaly_hashes:
 		buckets = collect_anomaly_buckets(anomalies or {}, ops_with_new_tags)
 		prompts: list[tuple[str, str, list[str]]] = []
@@ -1204,7 +1566,7 @@ def offer_client_pages(
 
 		for _, label, h_list in prompts:
 			ans = (
-				input(f"Open a page in Hydrus for {label} ({len(h_list)} file(s))? [y/N]: ")
+				input(f"Open a page in Hydrus for {label} ({len(h_list)} file(s))? [Y/N]: ")
 				.strip()
 				.lower()
 			)
@@ -1287,6 +1649,7 @@ def prompt_explicit_apply(
 		f"({num_clean_files} non-anomalous).\n"
 		f'To apply ONLY non-anomalous changes, type: yes, run\n'
 		f'To apply ALL proposed changes (including anomalies), type: Yes, run all weirdos\n'
+		f'To fix recurring anomalous tags and re-check anomalies, type: edit tags\n'
 		f'(Anything else will NOT apply changes.)'
 	)
 	response = input("Confirm apply: ").strip()
@@ -1294,6 +1657,8 @@ def prompt_explicit_apply(
 		return "clean"
 	if response.lower() == "yes, run all weirdos":
 		return "all"
+	if response.lower() == "edit tags":
+		return "edit_tags"
 	return "none"
 
 
@@ -1502,15 +1867,19 @@ def main() -> None:
 		)
 		sibling_substitutions.extend(file_subs)
 
+		post_sibling_tags = list(dict.fromkeys(
+			(client.resolve_sibling_chain(t) if api_status["can_edit_tags"] else t)
+			for t in rendered_tags
+		))
 		matched_ops.append(
 			{
 				"hash": file_hash,
 				"matched_tags": matched_sources,
 				"raw_rendered_tags": rendered_tags,
-				"rendered_tags": added_tags,
+				"rendered_tags": post_sibling_tags,
 				"added_tags": added_tags,
 				"implied_only_tags_added": implied_only_added,
-				"already_explicit_count": len(rendered_tags) - len(added_tags),
+				"already_explicit_count": len(post_sibling_tags) - len(added_tags),
 			}
 		)
 
@@ -1519,12 +1888,23 @@ def main() -> None:
 
 	total_rendered_tags = sum(len(op["rendered_tags"]) for op in matched_ops)
 	ops_with_new_tags = [op for op in matched_ops if op["added_tags"]]
+	already_explicit_ops = [
+		op for op in matched_ops if op.get("rendered_tags") and not op.get("added_tags")
+	]
+	already_explicit_hashes = [
+		op["hash"] for op in already_explicit_ops if op.get("hash")
+	]
 	total_added_tags = sum(len(op["added_tags"]) for op in ops_with_new_tags)
 
 	print(
 		f"Matched {len(matched_ops)} file(s): {total_rendered_tags} tag(s) rendered from templates, "
 		f"{total_added_tags} new tag(s) to add across {len(ops_with_new_tags)} file(s)."
 	)
+	if already_explicit_ops:
+		print(
+			f"Note: {len(already_explicit_ops)} matched file(s) already have all rendered tags "
+			f"explicitly (good candidates for cleaning up source match tags)."
+		)
 
 	anomalies = detect_anomalies(
 		client,
@@ -1543,6 +1923,7 @@ def main() -> None:
 		predicates=predicates,
 		ops_with_new_tags=ops_with_new_tags,
 		anomaly_hashes=anomaly_hashes,
+		already_explicit_hashes=already_explicit_hashes,
 		tag_service_key=tag_service_key,
 		file_service_key=file_service_key,
 		anomalies=anomalies,
@@ -1566,6 +1947,7 @@ def main() -> None:
 	clean_ops = filter_non_anomalous_ops(ops_with_new_tags, anomalies)
 	apply_mode = "none"
 	ops_to_apply: list[dict] = []
+	applied_replacements: dict[str, str] = {}
 
 	if not ops_with_new_tags:
 		print("All rendered tags already exist on matched files; nothing new to add.")
@@ -1580,15 +1962,50 @@ def main() -> None:
 		apply_mode = "all"
 		ops_to_apply = ops_with_new_tags
 	else:
-		apply_mode = prompt_explicit_apply(
-			len(clean_ops),
-			len(ops_with_new_tags),
-			dry_run_only=False,
-		)
-		if apply_mode == "clean":
-			ops_to_apply = clean_ops
-		elif apply_mode == "all":
-			ops_to_apply = ops_with_new_tags
+		while True:
+			clean_ops = filter_non_anomalous_ops(ops_with_new_tags, anomalies)
+			choice = prompt_explicit_apply(
+				len(clean_ops),
+				len(ops_with_new_tags),
+				dry_run_only=False,
+			)
+			if choice == "edit_tags":
+				ops_with_new_tags, new_reps = interactive_edit_common_anomalous_tags(
+					ops_with_new_tags,
+					anomalies,
+					file_present_tags,
+				)
+				if new_reps:
+					applied_replacements.update(new_reps)
+					print("Re-checking anomalies with updated proposed tags...")
+					anomalies = detect_anomalies(
+						client,
+						unmatched_hashes,
+						ops_with_new_tags,
+						file_present_tags,
+						low_count_threshold=LOW_DB_COUNT_THRESHOLD,
+					)
+					display_anomalies(anomalies)
+					anomaly_hashes = collect_anomaly_hashes(anomalies, ops_with_new_tags)
+					offer_client_pages(
+						client,
+						can_manage_pages=api_status["can_manage_pages"],
+						source_mode=source_mode,
+						predicates=predicates,
+						ops_with_new_tags=ops_with_new_tags,
+						anomaly_hashes=anomaly_hashes,
+						tag_service_key=tag_service_key,
+						file_service_key=file_service_key,
+						anomalies=anomalies,
+					)
+				continue
+
+			apply_mode = choice
+			if apply_mode == "clean":
+				ops_to_apply = clean_ops
+			elif apply_mode == "all":
+				ops_to_apply = ops_with_new_tags
+			break
 
 	actually_applied = bool(ops_to_apply) and apply_mode in ("clean", "all")
 	applied_tag_count = sum(len(op["added_tags"]) for op in ops_to_apply)
@@ -1600,6 +2017,11 @@ def main() -> None:
 			f"Applied {applied_tag_count} new tag(s) across {len(ops_to_apply)} file(s) "
 			f"on '{target_service}' (mode: {apply_mode})."
 		)
+	elif apply_mode == "clean" and ops_with_new_tags:
+		print(
+			"No non-anomalous files remained after filtering; nothing applied. "
+			'Use "Yes, run all weirdos" to apply remaining flagged ops.'
+		)
 	elif ops_with_new_tags:
 		print("Changes NOT applied. Exiting cleanly without modifying Hydrus.")
 
@@ -1608,6 +2030,7 @@ def main() -> None:
 		"timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
 		"dry_run": not actually_applied,
 		"apply_mode": apply_mode,
+		"tag_replacements": applied_replacements,
 		"dry_run_only_missing_permission": dry_run_only,
 		"api_url": api_url,
 		"key_name": api_status["key_name"],
@@ -1621,6 +2044,8 @@ def main() -> None:
 		"sibling_substitutions": sibling_substitutions,
 		"total_files_matched": len(matched_ops),
 		"total_files_with_new_tags": len(ops_with_new_tags),
+		"total_already_explicit_files": len(already_explicit_ops),
+		"already_explicit_hashes": already_explicit_hashes,
 		"total_clean_files_with_new_tags": len(clean_ops),
 		"total_rendered_tags": total_rendered_tags,
 		"total_added_tags": applied_tag_count if actually_applied else total_added_tags,
